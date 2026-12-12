@@ -2,7 +2,7 @@ import { noticeOpen } from '../dialog'
 import { useLocalStore } from '../../store/localStore'
 import pinia from '../../store/pinia'
 import { playerRefs } from './state'
-import { addSong, getSongUrl, registerNextTrackHandler } from './playback'
+import { addSong, clearPlayback, getSongUrl, registerNextTrackHandler, startMusic } from './playback'
 import { buildPlaylistCheckpoint } from './playlistCheckpoint.mjs'
 import { queueSelection, shuffledTracks } from './playbackOrder.mjs'
 
@@ -11,6 +11,9 @@ const {
   currentIndex,
   currentMusic,
   listInfo,
+  lyricShow,
+  playing,
+  playlistWidgetShow,
   playMode,
   progress,
   shuffleIndex,
@@ -18,6 +21,7 @@ const {
   songId,
   songList,
   volume,
+  widgetState,
 } = playerRefs
 
 let pendingPlaylist = null
@@ -58,12 +62,16 @@ export function localMusicHandle(list, firstOnly = false) {
   return firstOnly ? tracks[0] : tracks
 }
 
-function flattenTracks(nodes, result = []) {
+function indexTracks(nodes, byId = new Map()) {
   for (const node of nodes || []) {
-    if (node.children) flattenTracks(node.children, result)
-    else if (node.id && node.common && node.format) result.push(node)
+    if (node.children) indexTracks(node.children, byId)
+    else if (node.id && node.common && node.format) {
+      byId.set(node.id, node)
+      // v3 snapshots used the absolute path as the track id.
+      if (node.dirPath) byId.set(node.dirPath, node)
+    }
   }
-  return result
+  return byId
 }
 
 function supersedePendingRestore() {
@@ -71,24 +79,42 @@ function supersedePendingRestore() {
   playlistHydrated = true
 }
 
-export function addToList(listType, tracks) {
+function replaceQueue(listType, tracks, firstId) {
   supersedePendingRestore()
   listInfo.value = { id: 'local', type: listType }
   songList.value = [...tracks]
+  shuffledList.value = playMode.value === 3 ? shuffledTracks(tracks, firstId) : null
+  shuffleIndex.value = 0
   markStructureChanged()
-  savePlaylist()
+}
+
+export function addToList(listType, tracks) {
+  replaceQueue(listType, tracks, songId.value)
+  persistQueue()
 }
 
 export function addLocalMusicTOList(listType, localTracks, playId, playIndex) {
-  addToList(listType, localMusicHandle(localTracks))
-  addSong(playId, playIndex, true)
-  savePlaylist()
+  const index = localTracks[playIndex]?.id === playId ? playIndex : localTracks.findIndex((track) => track.id === playId)
+  if (index < 0) return
+  replaceQueue(listType, localMusicHandle(localTracks), playId)
+  addSong(playId, index, true)
+  persistQueue()
 }
 
 export function markPlaylistCleared() {
   supersedePendingRestore()
+  clearPlayback()
+  playlistWidgetShow.value = false
+  widgetState.value = true
+  lyricShow.value = false
+  listInfo.value = null
+  songList.value = []
+  shuffledList.value = null
+  currentIndex.value = 0
+  shuffleIndex.value = 0
+  songId.value = null
   markStructureChanged()
-  savePlaylist()
+  persistQueue()
 }
 
 export function setShuffledList(playAll = false) {
@@ -97,22 +123,49 @@ export function setShuffledList(playAll = false) {
   markStructureChanged()
 }
 
-function activeList() { return playMode.value === 3 ? shuffledList.value : songList.value }
 function activeIndex() { return playMode.value === 3 ? shuffleIndex.value : currentIndex.value }
 
-function playAt(index) {
+function playAt(index, autoplay = true) {
   const selection = queueSelection(playMode.value, index, songList.value, shuffledList.value)
   if (!selection) return
-  const { track } = selection
+  if (playMode.value === 3) shuffleIndex.value = selection.shuffleIndex
+  addSong(selection.track.id, selection.currentIndex, autoplay)
+  persistQueue()
+}
+
+// The widget always displays source order, including while shuffle is active.
+export function selectTrack(id, index) {
+  if (songList.value?.[index]?.id !== id) return
   if (playMode.value === 3) {
-    shuffleIndex.value = selection.shuffleIndex
-    currentIndex.value = selection.currentIndex
-  } else {
-    currentIndex.value = selection.currentIndex
+    shuffleIndex.value = shuffledList.value.findIndex((track) => track.id === id)
   }
-  songId.value = track.id
-  addSong(track.id, currentIndex.value, true)
-  savePlaylist()
+  addSong(id, index, true)
+  persistQueue()
+}
+
+export function removeTrack(index, id) {
+  const tracks = songList.value
+  if (!tracks?.[index] || tracks[index].id !== id) return
+  if (tracks.length === 1) return markPlaylistCleared()
+
+  const removingCurrent = index === currentIndex.value
+  tracks.splice(index, 1)
+  markStructureChanged()
+  if (playMode.value === 3) {
+    const shuffled = shuffledList.value
+    const removed = shuffled.findIndex((track) => track.id === id)
+    shuffled.splice(removed, 1)
+    if (removed < shuffleIndex.value) shuffleIndex.value -= 1
+  }
+  if (removingCurrent) {
+    // Continue in the existing shuffle order. In source order, deleting the
+    // last song keeps the previous song selected, as in the original widget.
+    const next = playMode.value === 3 ? shuffleIndex.value : Math.min(index, tracks.length - 1)
+    playAt(next, playing.value)
+  } else {
+    if (index < currentIndex.value) currentIndex.value -= 1
+    persistQueue()
+  }
 }
 
 export function playLast() { playAt(activeIndex() - 1) }
@@ -121,16 +174,8 @@ export function playNext() { playAt(activeIndex() + 1) }
 registerNextTrackHandler(playNext)
 
 export function changePlayMode() {
-  playMode.value = (playMode.value + 1) % 4
-  currentMusic.value?.loop(playMode.value === 2)
-  if (playMode.value === 3) setShuffledList()
-  else {
-    shuffledList.value = null
-    shuffleIndex.value = 0
-    markStructureChanged()
-  }
+  applyPlayMode((playMode.value + 1) % 4)
   windowApi.changeTrayMusicPlaymode(playMode.value)
-  savePlaylist()
 }
 
 export function applyPlayMode(mode) {
@@ -143,45 +188,41 @@ export function applyPlayMode(mode) {
     shuffleIndex.value = 0
     markStructureChanged()
   }
-  savePlaylist()
+  persistQueue()
 }
 
 export function playAll(listType, tracks) {
-  addToList(listType, tracks)
-  if (!songList.value?.length) return
-  if (playMode.value === 3) {
-    setShuffledList(true)
-    playAt(0)
-  } else {
-    addSong(songList.value[0].id, 0, true)
+  if (!tracks?.length) return
+  replaceQueue(listType, tracks)
+  playAt(0)
+}
+
+function insertNext(tracks, cursor, nextSong) {
+  const previous = tracks.findIndex((track) => track.id === nextSong.id)
+  if (previous >= 0) {
+    tracks.splice(previous, 1)
+    if (previous < cursor.value) cursor.value -= 1
   }
-  savePlaylist()
+  tracks.splice(cursor.value + 1, 0, nextSong)
 }
 
 export function addToNext(nextSong, autoplay) {
   if (!nextSong) return
-  if (!songList.value) songList.value = []
-  supersedePendingRestore()
-  if (nextSong.id === songId.value) return
-
-  const existingIndex = songList.value.findIndex((song) => song.id === nextSong.id)
-  if (existingIndex >= 0) {
-    songList.value.splice(existingIndex, 1)
-    if (existingIndex < currentIndex.value) currentIndex.value -= 1
+  if (nextSong.id === songId.value) {
+    if (autoplay) startMusic()
+    return
   }
-  songList.value.splice(currentIndex.value + 1, 0, nextSong)
-
-  if (playMode.value === 3) {
-    if (!shuffledList.value) shuffledList.value = []
-    const shuffledIndex = shuffledList.value.findIndex((song) => song.id === nextSong.id)
-    if (shuffledIndex >= 0) shuffledList.value.splice(shuffledIndex, 1)
-    shuffledList.value.splice(shuffleIndex.value + 1, 0, nextSong)
+  if (!songList.value?.length) {
+    replaceQueue('local', [nextSong], nextSong.id)
+    playAt(0, autoplay)
+    return
   }
+  insertNext(songList.value, currentIndex, nextSong)
+  if (playMode.value === 3) insertNext(shuffledList.value, shuffleIndex, nextSong)
   markStructureChanged()
-  if (autoplay) playNext()
-  else noticeOpen('已添加至下一首', 2)
-  if (songList.value.length === 1) addSong(nextSong.id, 0, autoplay)
-  savePlaylist()
+  if (autoplay) return playNext()
+  noticeOpen('已添加至下一首', 2)
+  persistQueue()
 }
 
 export function addToNextLocal(song, autoplay) { addToNext(localMusicHandle([song], true), autoplay) }
@@ -249,6 +290,10 @@ function ensureSaveLoop() {
   return saveLoop
 }
 
+function persistQueue() {
+  savePlaylist().catch((error) => console.error('[playlist.save]', error))
+}
+
 export function savePlaylist() {
   if (!playlistHydrated) return Promise.resolve()
   const checkpoint = compactPlaylistCheckpoint()
@@ -262,57 +307,71 @@ export function savePlaylist() {
 }
 
 export async function loadLastSong(initialPlaylist) {
-  pendingPlaylist = arguments.length ? initialPlaylist : await windowApi.getLastPlaylist()
-  if (pendingPlaylist) {
-    if (Number.isFinite(pendingPlaylist.volume)) volume.value = Math.max(0, Math.min(1, pendingPlaylist.volume))
-    if (Number.isInteger(pendingPlaylist.playMode)) playMode.value = Math.max(0, Math.min(3, pendingPlaylist.playMode))
-  } else {
+  const saved = arguments.length ? initialPlaylist : await windowApi.getLastPlaylist()
+  if (playlistHydrated) return
+  if (Number.isFinite(saved?.volume)) volume.value = Math.max(0, Math.min(1, saved.volume))
+  if (Number.isInteger(saved?.playMode)) playMode.value = Math.max(0, Math.min(3, saved.playMode))
+  if (Number.isSafeInteger(saved?.structureRevision)) structureRevision = Math.max(structureRevision, saved.structureRevision)
+  if (!(saved?.songIds ?? saved?.songList)?.length) {
     songList.value = []
     playlistHydrated = true
     markStructureChanged()
+    return
   }
+  pendingPlaylist = saved
   restorePlaylistFromLibrary(localStore.localMusicList)
+}
+
+function restoreShuffle(ids, tracks, byId, currentId) {
+  // Older checkpoints could contain the shuffle order of a different queue.
+  const remaining = new Map(tracks.map((track) => [track.id, track]))
+  const shuffled = []
+  for (const id of ids) {
+    const trackId = byId.get(id)?.id
+    if (!remaining.has(trackId)) continue
+    shuffled.push(remaining.get(trackId))
+    remaining.delete(trackId)
+  }
+  if (!shuffled.length) return shuffledTracks(tracks, currentId)
+  return shuffled.concat([...remaining.values()])
 }
 
 export function restorePlaylistFromLibrary(library) {
   if (!pendingPlaylist || !Array.isArray(library) || !library.length) return
   const saved = pendingPlaylist
-  const tracks = localMusicHandle(flattenTracks(library))
-  const byId = new Map()
-  for (const track of tracks) {
-    byId.set(track.id, track)
-    // v3 snapshots used the absolute path as the track id. Keep this alias so
-    // future compact ids can migrate old snapshots without losing the queue.
-    if (track.url) byId.set(track.url, track)
-  }
+  const byId = indexTracks(library)
   const songIds = saved.songIds || saved.songList?.map((track) => track.id) || []
   const shuffledSongIds = saved.shuffledSongIds || saved.shuffledList?.map((track) => track.id) || []
-  const restored = songIds.map((id) => byId.get(id)).filter(Boolean)
+  const oldIndex = Math.max(0, Math.min(Number(saved.currentIndex) || 0, songIds.length - 1))
+  const selected = byId.get(saved.currentSongId || songIds[oldIndex])
+  // Older queues can contain duplicate tracks from overlapping roots. Count
+  // surviving predecessors to find the next song if the selection is missing.
+  const resolved = new Set()
+  let predecessors = 0
+  for (const [index, id] of songIds.entries()) {
+    const track = byId.get(id)
+    if (!track || resolved.has(track)) continue
+    resolved.add(track)
+    if (index < oldIndex) predecessors += 1
+  }
   // An empty result can mean a removable/NAS library is temporarily absent.
   // Keep the pending snapshot until at least one saved track can be resolved,
   // or until an explicit user action supersedes it.
-  if (!restored.length) return
+  if (!resolved.size) return
 
-  pendingPlaylist = null
-  playlistHydrated = true
+  supersedePendingRestore()
+  const restored = localMusicHandle([...resolved])
   songList.value = restored
-  shuffledList.value = shuffledSongIds.map((id) => byId.get(id)).filter(Boolean)
   markStructureChanged()
-  const fallbackIndex = Math.max(0, Math.min(Number(saved.currentIndex) || 0, restored.length - 1))
-  const selectedId = saved.currentSongId || restored[fallbackIndex].id
-  const savedIndex = restored.findIndex((track) => track.id === selectedId || track.url === selectedId)
-  currentIndex.value = savedIndex >= 0 ? savedIndex : fallbackIndex
-  songId.value = restored[currentIndex.value].id
-  shuffleIndex.value = Math.max(0, Math.min(Number(saved.shuffleIndex) || 0, Math.max(0, shuffledList.value.length - 1)))
-  if (playMode.value === 3 && !shuffledList.value.length) setShuffledList()
+  const savedIndex = restored.findIndex((track) => track.id === selected?.id)
+  currentIndex.value = savedIndex >= 0 ? savedIndex : Math.min(predecessors, restored.length - 1)
+  const restoredId = restored[currentIndex.value].id
+  songId.value = restoredId
+  const shuffled = playMode.value === 3 ? restoreShuffle(shuffledSongIds, restored, byId, restoredId) : null
+  shuffledList.value = shuffled
+  shuffleIndex.value = shuffled?.findIndex((track) => track.id === restoredId) ?? 0
 
-  const requestedResume = Number.isFinite(saved.progress) ? Math.max(0, saved.progress) : 0
-  getSongUrl(currentIndex.value, false).then((music) => {
-    const duration = Number.isFinite(music?.duration?.()) ? Math.max(0, music.duration()) : 0
-    const resumeAt = Math.min(requestedResume, duration)
-    progress.value = resumeAt
-    if (resumeAt > 0 && music?.state() === 'loaded') music.seek(resumeAt)
-    windowApi.audioSetVolume(volume.value).catch((error) => console.error('[restore volume]', error))
-    windowApi.setSystemMediaVolume(volume.value).catch((error) => console.error('[restore media volume]', error))
-  })
+  const requestedResume = savedIndex >= 0 && Number.isFinite(saved.progress) ? Math.max(0, saved.progress) : 0
+  // Keep the saved position available to quit/periodic saves while decoding.
+  getSongUrl(currentIndex.value, false, requestedResume)
 }

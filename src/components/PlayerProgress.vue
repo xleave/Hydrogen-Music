@@ -45,6 +45,7 @@ function stopDrag() {
   dragging.value = false
   window.removeEventListener('mousemove', onMouseMove)
   window.removeEventListener('mouseup', stopDrag)
+  window.removeEventListener('blur', stopDrag)
 }
 
 function startDrag(event) {
@@ -54,6 +55,7 @@ function startDrag(event) {
   updateFromPointer(event)
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', stopDrag)
+  window.addEventListener('blur', stopDrag)
 }
 
 onBeforeUnmount(stopDrag)

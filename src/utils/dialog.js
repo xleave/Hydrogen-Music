@@ -1,7 +1,8 @@
+import pinia from '../store/pinia'
 import { useOtherStore } from '../store/otherStore';
 import { storeToRefs } from 'pinia';
 import { DialogQueue } from './dialogQueue.mjs'
-const otherStore =  useOtherStore()
+const otherStore = useOtherStore(pinia)
 const { dialogShow, dialogHeader, dialogText, noticeShow, noticeText, noticeOutAnimation } = storeToRefs(otherStore)
 
 const dialogQueue = new DialogQueue({

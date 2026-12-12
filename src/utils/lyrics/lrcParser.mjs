@@ -1,5 +1,5 @@
 const TIMESTAMP_PATTERN = /\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]/g
-const OFFSET_PATTERN = /^\[offset:([+-]?\d+)\]\s*$/i
+const OFFSET_PATTERN = /^\[offset:\s*([+-]?\d+)\s*\]$/i
 const METADATA_PATTERN = /^\[(?:ar|al|ti|au|by|re|ve|length|offset):.*\]\s*$/i
 const MATCH_TOLERANCE_MS = 50
 const INLINE_TRANSLATION_SEPARATOR = '\u2009'
@@ -35,11 +35,11 @@ function lyricText(value, extractInlineTranslation) {
 }
 
 function parseDocument(text, extractInlineTranslation = false) {
-  const sourceLines = String(text || '').split(/\r?\n/)
+  const sourceLines = String(text || '').split(/\r\n|[\r\n]/)
   let offsetMilliseconds = 0
   for (const sourceLine of sourceLines) {
     const offset = sourceLine.trim().match(OFFSET_PATTERN)
-    if (offset) offsetMilliseconds = Number(offset[1])
+    if (offset && Number.isSafeInteger(Number(offset[1]))) offsetMilliseconds = Number(offset[1])
   }
 
   const timed = []
@@ -113,13 +113,9 @@ export function parseLyrics(value) {
   const translated = parseDocument(value.tlyric?.lyric)
   const romanized = parseDocument(value.romalrc?.lyric)
   const synchronized = original.timed.length > 0
-  let lines = synchronized
+  const lines = synchronized
     ? timedLyrics(original, translated, romanized)
     : plainLyrics(original, translated, romanized)
-
-  if (lines.some((line) => line.lyric.includes('纯音乐'))) {
-    lines = [{ lyric: '纯音乐，请欣赏', time: 0 }]
-  }
 
   return {
     lines,

@@ -10,12 +10,9 @@ const localStore = useLocalStore(pinia)
 const libraryStore = useLibraryStore(pinia)
 const { isRefreshLocalFile } = storeToRefs(localStore)
 
-let artistMap = new Map()
-let albumMap = new Map()
-
-function classifyAdd(song) {
+function classifyAdd(song, artistMap, albumMap) {
     const artists = song.common.artists?.length ? song.common.artists : ['其他']
-    artists.forEach((artist) => {
+    new Set(artists).forEach((artist) => {
         if (!artistMap.has(artist)) {
             artistMap.set(artist, {
                 id: libraryEntityId('artist', [artist]),
@@ -42,11 +39,21 @@ function classifyAdd(song) {
     albumMap.get(albumId).trackIds.push(song.id)
 }
 
-function classify(arr) {
-    for (const item of arr || []) {
-        if (item.children) classify(item.children)
-        else if (item.common) classifyAdd(item)
+function classify(roots) {
+    const artistMap = new Map()
+    const albumMap = new Map()
+    const seen = new Set()
+    function visit(nodes) {
+        for (const item of nodes || []) {
+            if (item.children) visit(item.children)
+            else if (item.common && !seen.has(item.id)) {
+                // A selected root may also be a subfolder of another root.
+                seen.add(item.id)
+                classifyAdd(item, artistMap, albumMap)
+            }
+        }
     }
+    visit(roots)
     return {
         artists: Array.from(artistMap.values()),
         albums: Array.from(albumMap.values())
@@ -71,14 +78,14 @@ windowApi.localMusicCount((event, count) => {
 
 windowApi.localMusicFiles((event, localData) => {
     if (localData.type === 'local' && localData.unchanged !== true) {
-        artistMap = new Map()
-        albumMap = new Map()
         const classified = classify(localData.locaFilesMetadata)
         localStore.setLibraryData(
             localData.dirTree,
             localData.locaFilesMetadata,
             classified,
-            localData.revision || null,
+            // An incomplete scan cannot serve as the basis of an unchanged
+            // response: the next complete scan must retry playlist recovery.
+            localData.complete === false ? null : localData.revision || null,
         )
         libraryStore.clearExpandedFolders()
         // Cached snapshots are complete by construction. A live scan can be

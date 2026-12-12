@@ -12,6 +12,22 @@ export function centeredLyricLineOffset(lineTop, lineHeight) {
   return -(Math.max(0, lineTop) + Math.max(0, lineHeight) / 2)
 }
 
+export function measureLyricLineCenter(line) {
+  if (!line) return null
+  // The text starts at the row's top. Its offsetTop can already include
+  // the row's offset when both elements share the same offset parent.
+  const text = line.firstElementChild || line
+  return line.offsetTop + text.offsetHeight / 2
+}
+
+export function visibleLyricLines(lines, preferences) {
+  if (!lines) return []
+  if (preferences.includes('original')) return lines
+  const translations = preferences.includes('trans')
+  const romanization = preferences.includes('roma')
+  return lines.filter((line) => (translations && line.tlyric) || (romanization && line.rlyric))
+}
+
 export function centeredLyricBlockOffset(totalHeight) {
   return -Math.max(0, totalHeight) / 2
 }

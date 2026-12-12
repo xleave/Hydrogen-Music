@@ -6,7 +6,32 @@ import {
   centeredLyricBlockOffset,
   centeredLyricLineOffset,
   lyricBlurRadius,
+  measureLyricLineCenter,
+  visibleLyricLines,
 } from '../src/utils/lyricLayout.mjs'
+
+test('row and text sharing an offset parent do not double the vertical offset', () => {
+  const line = {
+    offsetTop: 340,
+    offsetHeight: 150, // 70px text plus the interlude indicator
+    firstElementChild: { offsetTop: 340, offsetHeight: 70 },
+  }
+  assert.equal(measureLyricLineCenter(line), 375)
+  assert.equal(measureLyricLineCenter(undefined), null)
+})
+
+test('translation-only and romanization-only modes skip rows without that variant', () => {
+  const lines = [
+    { lyric: 'A', tlyric: '一', time: 1 },
+    { lyric: 'B', time: 2 },
+    { lyric: 'C', rlyric: 'shi', time: 3 },
+  ]
+  assert.deepEqual(visibleLyricLines(lines, ['trans']), [lines[0]])
+  assert.deepEqual(visibleLyricLines(lines, ['roma']), [lines[2]])
+  assert.deepEqual(visibleLyricLines(lines, ['trans', 'roma']), [lines[0], lines[2]])
+  assert.equal(visibleLyricLines(lines, ['original', 'trans']), lines)
+  assert.deepEqual(visibleLyricLines(lines, []), [])
+})
 
 test('the active timed lyric stays at the vertical center of the lyric viewport', () => {
   const viewportCenter = 400

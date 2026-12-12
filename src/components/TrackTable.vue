@@ -1,9 +1,9 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import { useRouter } from 'vue-router'
-import { songTime2, addLocalMusicTOList, setShuffledList } from '../utils/player'
+import { songTime2, addLocalMusicTOList } from '../utils/player'
 import { noticeOpen } from '../utils/dialog'
 import { useCollectionStore } from '../store/collectionStore'
 import { useLocalStore } from '../store/localStore'
@@ -22,10 +22,12 @@ const playerStore = usePlayerStore()
 const collectionStore = useCollectionStore()
 const localStore = useLocalStore()
 const otherStore = useOtherStore()
-const { songId, playMode } = storeToRefs(playerStore)
+const { songId } = storeToRefs(playerStore)
 
 const searchQuery = ref('')
 const sortMode = ref('default')
+const scroller = ref(null)
+watch([searchQuery, sortMode], () => scroller.value?.scrollToTop(), { flush: 'post' })
 
 const sortedData = computed(() => {
   const ordered = sortMode.value === 'modified_desc'
@@ -35,9 +37,9 @@ const sortedData = computed(() => {
 })
 
 function formatTrack(item) {
-  const sampleRate = item.format?.sampleRate ? `${item.format.sampleRate / 1000}KHz` : '--KHz'
-  const bits = item.format?.bitsPerSample ? `${item.format.bitsPerSample}Bits` : '--Bits'
-  const bitrate = item.format?.bitrate ? `${Math.round(item.format.bitrate / 1000)}Kpbs` : '--Kpbs'
+  const sampleRate = item.format?.sampleRate ? `${item.format.sampleRate / 1000}kHz` : '--kHz'
+  const bits = item.format?.bitsPerSample ? `${item.format.bitsPerSample}bit` : '--bit'
+  const bitrate = item.format?.bitrate ? `${Math.round(item.format.bitrate / 1000)}kbps` : '--kbps'
   return `${sampleRate}/${bits}/${bitrate}`
 }
 
@@ -51,7 +53,6 @@ function play(id) {
   const visibleIndex = visibleSongs.findIndex((song) => song.id === id)
   if (visibleIndex < 0) return
   addLocalMusicTOList(props.listType || router.currentRoute.value.name, visibleSongs, id, visibleIndex)
-  if (playMode.value === 3) setShuffledList()
 }
 
 function openMenu(event, item) {
@@ -103,7 +104,7 @@ function toggleFavorite(item) {
       </label>
     </div>
 
-    <RecycleScroller class="virtual-list" :items="sortedData" :item-size="68" key-field="id" v-slot="{ item, index }">
+    <RecycleScroller ref="scroller" class="virtual-list" :items="sortedData" :item-size="68" key-field="id" v-slot="{ item, index }">
       <div class="list-item" :class="{ 'list-item-playing': songId === item.id }" @dblclick="play(item.id)" @contextmenu="openMenu($event, item)">
         <div class="item-title">
           <div class="item-state">

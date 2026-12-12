@@ -113,6 +113,13 @@ export const useLocalStore = defineStore('localStore', {
         }
     },
     actions: {
+        clearLibraryData() {
+            this.detailRequestId += 1
+            this.currentType = null
+            this.clearSelectedDetail()
+            this.isRefreshLocalFile = false
+            this.setLibraryData(null, null, null)
+        },
         setLibraryData(dirTree, filesMetadata, classifyData, revision = null) {
             const selectedType = this.currentType
             const selectedId = this.currentSelectedInfo?.id
@@ -143,6 +150,9 @@ export const useLocalStore = defineStore('localStore', {
             return target
         },
         resolveTrackIds(trackIds) {
+            // The raw lookup map is deliberately non-reactive. Reading the
+            // snapshot makes open collections recompute when a scan finishes.
+            if (!this.localMusicList) return []
             return asRaw((trackIds || []).map((id) => trackById.get(id)).filter(Boolean))
         },
         filterTracks(tracks, query) {

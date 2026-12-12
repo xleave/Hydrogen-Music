@@ -160,6 +160,11 @@ impl AudioState {
 
     pub fn seek(&self, position: f64) -> Result<AudioStatus, String> {
         self.with_output(|output| {
+            // Rodio waits for the audio callback to acknowledge a seek. A
+            // disconnected device may no longer run that callback.
+            if self.device_faulted.load(Ordering::Acquire) {
+                return Err(DEVICE_FAULT.to_string());
+            }
             let target = Duration::from_secs_f64(position.max(0.0)).min(output.duration);
             output
                 .player
@@ -183,15 +188,14 @@ impl AudioState {
         self.with_output(|output| Ok(output.status()))
     }
 
-    pub fn position(&self) -> f64 {
-        let Ok(mut core) = self.core.lock() else {
-            return 0.0;
-        };
+    pub fn position(&self) -> Option<f64> {
+        // Exit must not block on an in-flight load or seek. The saved
+        // checkpoint is the fallback until a source is available.
+        let core = self.core.try_lock().ok()?;
         core.output
-            .as_mut()
+            .as_ref()
             .filter(|output| output.loaded)
             .map(|output| output.player.get_pos().min(output.duration).as_secs_f64())
-            .unwrap_or(0.0)
     }
 
     pub fn stop(&self) -> Result<(), String> {

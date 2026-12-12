@@ -39,7 +39,7 @@ export function initializePlayerLifecycle() {
   cleanup?.()
   registerPlaybackCheckpointHandler(savePlaylist)
   const disposers = []
-  let draggingProgress = false
+  let draggingMusic = null
   const checkpointTimer = setInterval(() => {
     savePlaylist().catch((error) => console.error('[playlist checkpoint]', error))
   }, 10_000)
@@ -52,16 +52,25 @@ export function initializePlayerLifecycle() {
     else windowApi.setSystemMediaVolume(normalized).catch((error) => console.error('[media.volume]', error))
   }, { flush: 'sync' })
 
+  // Watch only preferences. A deep store subscription would traverse the
+  // entire queue and write localStorage on every progress tick.
+  const stopLyricWatch = watch([playerRefs.lyricPreferences, playerRefs.lyricBlur], ([lyricPreferences, lyricBlur]) => {
+    try {
+      localStorage.setItem('playerStore', JSON.stringify({ lyricPreferences, lyricBlur }))
+    } catch (error) {
+      console.error('[lyrics.preferences]', error)
+    }
+  })
+
   const onMouseDown = (event) => {
-    if (event.target instanceof Element && event.target.closest('[data-player-progress]')) {
+    if (event.button === 0 && currentMusic.value && event.target instanceof Element && event.target.closest('[data-player-progress]')) {
       changeProgressByDragStart()
-      draggingProgress = true
+      draggingMusic = currentMusic.value
     }
   }
   const onMouseUp = () => {
-    if (!draggingProgress) return
-    changeProgressByDragEnd(progress.value)
-    draggingProgress = false
+    if (draggingMusic && draggingMusic === currentMusic.value) changeProgressByDragEnd(progress.value)
+    draggingMusic = null
   }
   const onClick = (event) => {
     if (playlistWidgetShow.value) {
@@ -73,11 +82,14 @@ export function initializePlayerLifecycle() {
 
   window.addEventListener('mousedown', onMouseDown)
   window.addEventListener('mouseup', onMouseUp)
+  window.addEventListener('blur', onMouseUp)
   window.addEventListener('click', onClick)
   disposers.push(
     stopVolumeWatch,
+    stopLyricWatch,
     () => window.removeEventListener('mousedown', onMouseDown),
     () => window.removeEventListener('mouseup', onMouseUp),
+    () => window.removeEventListener('blur', onMouseUp),
     () => window.removeEventListener('click', onClick),
     windowApi.playOrPauseMusic(() => (playing.value ? pauseMusic() : startMusic())),
     windowApi.lastOrNextMusic((event, option) => (option === 'last' ? playLast() : playNext())),
@@ -95,8 +107,7 @@ export function initializePlayerLifecycle() {
       if (!currentMusic.value) return
       const delta = mode === 'forward' ? 3 : -3
       const target = Math.max(0, Math.min(currentMusic.value.duration(), progress.value + delta))
-      progress.value = target
-      currentMusic.value.seek(target)
+      changeProgress(target)
     }),
     windowApi.beforeTrayHide(flushApplicationState),
     windowApi.beforeQuit(flushApplicationState),

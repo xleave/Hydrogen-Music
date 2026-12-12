@@ -205,9 +205,14 @@ async function runExitFlush(playlist) {
   }
 }
 
+function invalidateLibraryRequests() {
+  scanRequestId += 1
+}
+
 async function getCachedLibrary(params = {}) {
+  const requestId = scanRequestId
   const result = await invoke('get_cached_library')
-  if (!result) return null
+  if (!result || requestId !== scanRequestId) return null
   emit('localMusicFiles', { ...result, type: params.type, cached: true })
   return result
 }
@@ -247,6 +252,7 @@ export function installWindowApi() {
     beforeQuit: (callback) => subscribe('beforeQuit', callback),
     beforeTrayHide: (callback) => subscribe('beforeTrayHide', callback),
     exitApp: (playlist) => runExitFlush(playlist),
+    invalidateLibraryRequests,
     getCachedLibrary,
     scanLocalMusic,
     localMusicFiles: (callback) => subscribe('localMusicFiles', callback),

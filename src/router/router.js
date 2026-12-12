@@ -10,6 +10,13 @@ import pinia from '../store/pinia'
 const localStore = useLocalStore(pinia)
 const libraryStore = useLibraryStore(pinia)
 
+function enterLocalDetail(to) {
+  // Going back from Settings can target a folder that has just been removed.
+  if (!localStore.updateLocalMusicDetail(to.name, to.query, to.params.id)) {
+    return { name: 'mymusic', replace: true }
+  }
+}
+
 const routes = [
   {
     path: '/',
@@ -24,19 +31,19 @@ const routes = [
         path: 'local/files',
         name: 'localFiles',
         component: LocalMusicDetail,
-        beforeEnter: (to) => localStore.updateLocalMusicDetail(to.name, to.query),
+        beforeEnter: enterLocalDetail,
       },
       {
         path: 'local/album/:id',
         name: 'localAlbum',
         component: LocalMusicDetail,
-        beforeEnter: (to) => localStore.updateLocalMusicDetail(to.name, null, to.params.id),
+        beforeEnter: enterLocalDetail,
       },
       {
         path: 'local/artist/:id',
         name: 'localArtist',
         component: LocalMusicDetail,
-        beforeEnter: (to) => localStore.updateLocalMusicDetail(to.name, null, to.params.id),
+        beforeEnter: enterLocalDetail,
       },
       {
         path: 'collection/:id',

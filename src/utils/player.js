@@ -4,7 +4,6 @@ export {
   changeProgressByDragEnd,
   changeProgressByDragStart,
   pauseMusic,
-  play,
   startMusic,
   startProgress,
   stopMusic,
@@ -24,8 +23,10 @@ export {
   playAll,
   playLast,
   playNext,
+  removeTrack,
   restorePlaylistFromLibrary,
   savePlaylist,
+  selectTrack,
   setShuffledList,
 } from './player/playlist'
 
