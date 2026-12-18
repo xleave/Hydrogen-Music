@@ -5,10 +5,15 @@ const { isLyricDelay, lyricAnimationRevision, lyricShow, playerChangeSong, widge
 let delayTimer = null
 
 export async function loadLocalLyrics(filePath, requestId, currentRequestId) {
-  const value = await windowApi.getLocalMusicLyric(filePath)
-  if (requestId !== currentRequestId()) return false
-  playerStore.applyParsedLyrics(parseLyrics(value ? { lrc: { lyric: value } } : null))
-  return true
+  try {
+    const value = await windowApi.getLocalMusicLyric(filePath)
+    if (requestId !== currentRequestId()) return false
+    playerStore.applyParsedLyrics(parseLyrics(value ? { lrc: { lyric: value } } : null))
+    return true
+  } finally {
+    // An unreadable sidecar must not leave the title and cover faded out.
+    if (requestId === currentRequestId()) revealLyrics()
+  }
 }
 
 export function resetLyricAnimation(delay = 600) {
@@ -26,11 +31,9 @@ export function prepareLyricsForTrackChange() {
   }
 }
 
-export function revealLyrics() {
-  if (!lyricShow.value && !widgetState.value) {
-    lyricShow.value = true
-    playerChangeSong.value = false
-  }
+function revealLyrics() {
+  playerChangeSong.value = false
+  if (!widgetState.value) lyricShow.value = true
 }
 
 export function disposeLyrics() {

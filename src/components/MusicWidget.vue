@@ -24,7 +24,7 @@
   <div class="music-widget">
     <div class="music-progress-container">
         <PlayerProgress data-player-progress class="music-progress" v-model="progress" :max="time" />
-        <div class="music-time">{{songTime2(progress)}} / {{songTime2(time)}}</div>
+        <div class="music-time">{{songTime2(progress)}} / {{time > 0 ? songTime2(time) : '--:--'}}</div>
     </div>
     <div class="music-info">
         <div class="music-img" @click="showPlayer()">

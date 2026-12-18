@@ -14,6 +14,19 @@ test('LRC offset applies to every timestamp on a line', () => {
   ])
 })
 
+test('carriage-return LRC lines keep separate text and respect a padded negative offset', () => {
+  const parsed = parseLyrics({ lrc: { lyric: '[offset: -150 ]\r[00:00.10]A\r[00:02.00]B' } })
+  assert.deepEqual(parsed.lines.map((line) => [line.time, line.lyric]), [[0, 'A'], [1.85, 'B']])
+})
+
+test('the word 纯音乐 never discards lyrics or makes plain text seekable', () => {
+  const timed = parseLyrics({ lrc: { lyric: '[00:01]开头\n[00:02]如果这是纯音乐\n[00:03]结尾' } })
+  assert.deepEqual(timed.lines.map((line) => line.lyric), ['开头', '如果这是纯音乐', '结尾'])
+  const plain = parseLyrics({ lrc: { lyric: '纯音乐，请欣赏' } })
+  assert.equal(plain.synchronized, false)
+  assert.equal(plain.lines[0].time, null)
+})
+
 test('translation and romanization align within normal timestamp drift', () => {
   const parsed = parseLyrics({
     lrc: { lyric: '[00:01.000]Original' },

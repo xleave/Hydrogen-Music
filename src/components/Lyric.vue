@@ -7,6 +7,9 @@ import {
   centeredLyricBlockOffset,
   centeredLyricLineOffset,
   lyricBlurRadius,
+  lyricPlaybackState,
+  measureLyricLineCenter,
+  visibleLyricLines,
 } from '../utils/lyricLayout.mjs'
 import { usePlayerStore } from '../store/playerStore'
 
@@ -30,16 +33,13 @@ const {
 } = storeToRefs(playerStore)
 
 const activeIndex = ref(-1)
-const interludeIndex = ref(null)
-const interludeAnimation = ref(false)
-const interludeRemainingTime = ref(0)
+const interlude = ref(null)
 const isLyricActive = ref(true)
 const lyricAutoTrack = ref(null)
 const lyricTrack = ref(null)
 const measuredTrackHeight = ref(0)
 const autoTrackOffset = ref(0)
 let scrollTimer = null
-let interludeTimer = null
 let wheelFrame = null
 let returnTimer = null
 let trackResizeObserver = null
@@ -49,7 +49,7 @@ let pendingWheelDelta = 0
 let wheelVelocity = 0
 let isReturning = false
 
-const displayedLyrics = computed(() => lyricsObjArr.value || [])
+const displayedLyrics = computed(() => visibleLyricLines(lyricsObjArr.value, lyricPreferences.value))
 
 const lineHeight = computed(() => calculateLyricLineHeight({
   original: lyricSize.value,
@@ -75,18 +75,8 @@ function setTrackOffset(offset) {
   }
 }
 
-function lyricLineElement(index) {
-  if (index < 0) return null
-  const line = lyricAutoTrack.value?.children[index]
-  return line instanceof HTMLElement ? line : null
-}
-
 function lyricLineCenter(index) {
-  const line = lyricLineElement(index)
-  if (!line) return null
-  const content = line.querySelector(':scope > .line')
-  const target = content instanceof HTMLElement ? content : line
-  return line.offsetTop + target.offsetTop + target.offsetHeight / 2
+  return measureLyricLineCenter(lyricAutoTrack.value?.children[index])
 }
 
 function syncCenteredOffset() {
@@ -159,27 +149,11 @@ function resetManualScroll(immediate = false) {
   })
 }
 
-function findActiveLine(seek) {
-  if (!lyricsSynchronized.value) return -1
-  const lines = displayedLyrics.value
-  let low = 0
-  let high = lines.length - 1
-  let result = -1
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2)
-    if (lines[middle].time <= seek + 0.2) {
-      result = middle
-      low = middle + 1
-    } else {
-      high = middle - 1
-    }
-  }
-  return result
-}
-
 function updateActiveLine(seek) {
   if (!Number.isFinite(seek)) return
-  const nextIndex = findActiveLine(seek)
+  const { activeIndex: nextIndex, interlude: gap } = lyricPlaybackState(
+    lyricsObjArr.value, displayedLyrics.value, seek, lyricInterludeTime.value,
+  )
   if (nextIndex !== activeIndex.value) {
     const previousIndex = activeIndex.value
     if (!isLyricActive.value && !isReturning && previousIndex >= -1) {
@@ -193,22 +167,8 @@ function updateActiveLine(seek) {
     activeIndex.value = nextIndex
   }
 
-  const nextLine = displayedLyrics.value[nextIndex + 1]
-  const remaining = nextLine ? nextLine.time - seek : 0
-  interludeRemainingTime.value = Math.max(0, Math.trunc(remaining - 1))
-  if (remaining >= lyricInterludeTime.value) {
-    interludeIndex.value = nextIndex
-    if (!interludeAnimation.value && !interludeTimer) {
-      interludeTimer = setTimeout(() => {
-        interludeAnimation.value = true
-        interludeTimer = null
-      }, 1000)
-    }
-  } else {
-    clearTimeout(interludeTimer)
-    interludeTimer = null
-    interludeAnimation.value = false
-    interludeIndex.value = null
+  if (gap?.remaining !== interlude.value?.remaining || gap?.visible !== interlude.value?.visible) {
+    interlude.value = gap
   }
 }
 
@@ -288,20 +248,19 @@ function handleWheel(event) {
 }
 
 watch(
-  () => [progress.value, widgetState.value, lyricShow.value, lyricsObjArr.value, lyricsSynchronized.value],
-  ([seek, isWidget, showLyric, lines]) => {
-    if (!isWidget && showLyric && lines) updateActiveLine(Number(seek))
+  [displayedLyrics, progress, widgetState, lyricShow, lyricsSynchronized, lyricInterludeTime],
+  ([lines, seek, isWidget, showLyric], [previousLines]) => {
+    // A paused track may never emit another progress update after lyrics arrive.
+    if (lines !== previousLines) {
+      activeIndex.value = -1
+      interlude.value = null
+      resetManualScroll(true)
+      scheduleCenteredOffset()
+    }
+    if (!isWidget && showLyric && lines.length) updateActiveLine(Number(seek))
   },
   { immediate: true },
 )
-
-watch(lyricsObjArr, () => {
-  activeIndex.value = -1
-  interludeAnimation.value = false
-  interludeIndex.value = null
-  resetManualScroll(true)
-  scheduleCenteredOffset()
-})
 
 watch(lyricAnimationRevision, () => {
   resetManualScroll(true)
@@ -325,7 +284,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   centeringRevision += 1
   clearTimeout(scrollTimer)
-  clearTimeout(interludeTimer)
   clearTimeout(returnTimer)
   cancelWheelFrame()
   trackResizeObserver?.disconnect()
@@ -336,7 +294,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="lyric-container">
     <Transition name="fade">
-      <div v-show="lyricsObjArr && lyricShow && lyricPreferences.includes('original')" class="lyric-area" @wheel.prevent="handleWheel">
+      <div v-show="displayedLyrics.length && lyricShow" class="lyric-area" @wheel.prevent="handleWheel">
         <div ref="lyricTrack" class="lyric-track" :class="{ 'lyric-track-manual': !isLyricActive || isReturning }">
           <div ref="lyricAutoTrack" class="lyric-auto-track" :style="autoTrackStyle">
             <div class="lyric-line" :style="lineStyle(index)" v-for="(item, index) in displayedLyrics" :key="`${item.time}-${index}`" v-show="item.lyric">
@@ -348,7 +306,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="hilight" :class="{'hilight-active': index === activeIndex}"></div>
               </div>
-              <div v-if="activeIndex !== -1 && interludeIndex === index" class="music-interlude" :class="{'music-interlude-in': interludeAnimation}">
+              <div v-if="interlude && activeIndex === index" class="music-interlude" :class="{'music-interlude-in': interlude.visible}">
                 <div class="interlude-left">
                   <div class="diamond">
                     <div class="diamond-inner"></div>
@@ -356,7 +314,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="interlude-right">
                   <div class="triangle"></div>
-                  <span class="remaining">THE REMAINING TIME: {{interludeRemainingTime}}</span>
+                  <span class="remaining">THE REMAINING TIME: {{interlude.remaining}}</span>
                   <div class="interlude-title">
                     <span class="title">MUSIC INTERLUDE</span>
                     <div class="title-style">
@@ -372,7 +330,7 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
     <Transition name="fade">
-      <div v-show="!lyricsObjArr || !lyricPreferences.includes('original')" class="lyric-nodata">
+      <div v-show="!displayedLyrics.length" class="lyric-nodata">
           <div class="line1"></div>
           <span class="tip">Lyric-Area</span>
           <div class="line2"></div>

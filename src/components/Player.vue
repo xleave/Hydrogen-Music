@@ -39,7 +39,7 @@
             <div class="player-process">
                 <div class="process-time">
                     <span class="time-current">{{songTime2(progress)}}</span>
-                    <span class="time-end">{{songTime2(time)}}</span>
+                    <span class="time-end">{{time > 0 ? songTime2(time) : '--:--'}}</span>
                 </div>
                 <div class="process">
                     <PlayerProgress data-player-progress class="music-progress" v-model="progress" :max="time" />

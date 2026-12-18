@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 const props = defineProps({
   modelValue: { type: Number, default: 0 },
@@ -45,17 +45,23 @@ function stopDrag() {
   dragging.value = false
   window.removeEventListener('mousemove', onMouseMove)
   window.removeEventListener('mouseup', stopDrag)
+  window.removeEventListener('blur', stopDrag)
 }
 
 function startDrag(event) {
-  if (event.button !== 0) return
+  if (event.button !== 0 || !(props.max > 0)) return
   event.preventDefault()
   dragging.value = true
   updateFromPointer(event)
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', stopDrag)
+  window.addEventListener('blur', stopDrag)
 }
 
+// Changing the source resets its duration before the new decoder starts.
+watch(() => props.max, (max) => {
+  if (!(max > 0)) stopDrag()
+})
 onBeforeUnmount(stopDrag)
 </script>
 

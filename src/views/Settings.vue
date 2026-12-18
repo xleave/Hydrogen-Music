@@ -1,7 +1,7 @@
 <script setup>
-import { computed, onActivated, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
-import { dialogOpen } from '../utils/dialog'
+import { dialogOpen, noticeOpen } from '../utils/dialog'
 import {
   flushSettings,
   initSettings,
@@ -38,6 +38,8 @@ const customFont = ref('')
 const fontOptions = ref([{ label: '使用应用默认字体', value: '' }])
 const fontLoading = ref(false)
 const hydrating = ref(true)
+const loadFailed = ref(false)
+let disposed = false
 const saveState = settingsSaveState
 
 const saveStateLabel = computed(() => ({
@@ -95,6 +97,7 @@ async function loadSystemFonts() {
     const fonts = await windowApi.listSystemFonts()
     const options = (fonts || []).map((family) => ({ label: family, value: family }))
     fontOptions.value = [{ label: '使用应用默认字体', value: '' }, ...options]
+    ensureCurrentFontOption()
   } catch (error) {
     console.error('[fonts.list]', error)
   } finally {
@@ -111,11 +114,9 @@ function ensureCurrentFontOption() {
 async function hydrateSettings() {
   hydrating.value = true
   resetSettingsPersistence()
-  const [settings] = await Promise.all([
-    windowApi.getSettings(),
-    loadSystemFonts(),
-  ])
-  if (settings) {
+  try {
+    const settings = await windowApi.getSettings()
+    if (disposed) return
     lyricSize.value = settings.music.lyricSize
     tlyricSize.value = settings.music.tlyricSize
     rlyricSize.value = settings.music.rlyricSize
@@ -125,14 +126,22 @@ async function hydrateSettings() {
     globalShortcuts.value = settings.other.globalShortcuts
     quitApp.value = settings.other.quitApp
     customFont.value = settings.other.customFont || ''
+  } catch (error) {
+    loadFailed.value = true
+    console.error('[settings.load]', error)
+    return
   }
   ensureCurrentFontOption()
-  insertCustomFontStyle(customFont.value)
+  // Flush watchers while hydrating so simply opening Settings never rewrites it.
+  await nextTick()
+  if (disposed) return
   hydrating.value = false
+  loadSystemFonts()
   await applyShortcuts()
 }
 
-onActivated(hydrateSettings)
+onMounted(hydrateSettings)
+onBeforeUnmount(() => { disposed = true })
 
 watch(
   [lyricSize, tlyricSize, rlyricSize, lyricInterlude, localFolder, shortcutsList, globalShortcuts, quitApp],
@@ -156,7 +165,14 @@ watch(selectedShortcut, (value, previous) => {
 })
 
 onBeforeRouteLeave(async () => {
-  await flushSettings().catch((error) => console.error('[settings.flush]', error))
+  if (hydrating.value) return
+  try {
+    await flushSettings()
+  } catch (error) {
+    console.error('[settings.flush]', error)
+    noticeOpen('设置保存失败，请重试', 3)
+    return false
+  }
   await initSettings()
 })
 
@@ -164,11 +180,18 @@ function routerChange() {
   router.back()
 }
 
-function selectFolder(type) {
-  if (type !== 'local') return
-  windowApi.openFile().then((path) => {
-    if (path && !localFolder.value.includes(path)) localFolder.value.push(path)
-  })
+async function selectFolder(type) {
+  if (type !== 'local' || hydrating.value) return
+  try {
+    // The native picker also writes settings. Finish older edits first so a
+    // pending save cannot remove the newly authorized directory.
+    await flushSettings()
+    const path = await windowApi.openFile()
+    if (!disposed && path && !localFolder.value.includes(path)) localFolder.value.push(path)
+  } catch (error) {
+    console.error('[settings.folder]', error)
+    noticeOpen('添加音乐目录失败', 3)
+  }
 }
 
 function deleteLocalFolder(index) {
@@ -269,10 +292,13 @@ function toGithub() {
         <path d="M716.608 1010.112L218.88 512.384 717.376 13.888l45.248 45.248-453.248 453.248 452.48 452.48z" />
       </svg>
       <span class="setting-title">设置</span>
-      <span class="save-status" :class="`save-${saveState}`">{{ saveStateLabel }}</span>
+      <span v-if="hydrating" class="save-status" :class="{ 'save-failed': loadFailed }">
+        {{ loadFailed ? '读取设置失败，请返回后重试' : '正在读取设置…' }}
+      </span>
+      <span v-else class="save-status" :class="`save-${saveState}`">{{ saveStateLabel }}</span>
     </div>
 
-    <div class="settings-container">
+    <div v-if="!hydrating" class="settings-container">
       <h1 class="settings-title">设置</h1>
       <div class="settings">
         <div class="settings-item">

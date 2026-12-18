@@ -2,15 +2,16 @@ import { defineStore } from "pinia";
 
 const LYRIC_PREFERENCES = new Set(['original', 'trans', 'roma'])
 
-function initialLyricPreferences() {
-    if (typeof localStorage === 'undefined') return ['original']
+function initialLyricSettings() {
     try {
         const persisted = JSON.parse(localStorage.getItem('playerStore') || 'null')
         const values = persisted?.lyricPreferences || persisted?.lyricType
-        if (!Array.isArray(values)) return ['original']
-        return [...new Set(values.filter((value) => LYRIC_PREFERENCES.has(value)))]
+        const lyricPreferences = Array.isArray(values)
+            ? [...new Set(values.filter((value) => LYRIC_PREFERENCES.has(value)))]
+            : ['original']
+        return { lyricPreferences, lyricBlur: persisted?.lyricBlur === true }
     } catch {
-        return ['original']
+        return { lyricPreferences: ['original'], lyricBlur: false }
     }
 }
 
@@ -38,7 +39,7 @@ export const usePlayerStore = defineStore('playerStore', {
             lyricSize: null,
             tlyricSize: null,
             rlyricSize: null,
-            lyricPreferences: initialLyricPreferences(),
+            ...initialLyricSettings(),
             lyricAvailability: { original: false, trans: false, roma: false },
             lyricInterludeTime: null, //歌词间奏等待时间
             lyricShow: false, //歌词是否显示
@@ -46,7 +47,6 @@ export const usePlayerStore = defineStore('playerStore', {
             isLyricDelay: true, //调整进度的时候禁止赋予delay属性
             localCoverUrl: null, //当前歌曲封面缓存 URL
             forbidLastRouter: false, //在主动跳转router时禁用回到上次离开的路由的地址功能
-            lyricBlur: false,
         }
     },
     getters: {
@@ -69,11 +69,5 @@ export const usePlayerStore = defineStore('playerStore', {
                 ? this.lyricPreferences.filter((value) => value !== type)
                 : [...this.lyricPreferences, type]
         },
-    },
-    persist: {
-        storage: localStorage,
-        // 播放队列、歌曲、进度、音量和播放模式统一由 last-playlist.json 持久化，
-        // 避免与 localStorage 形成两套 source of truth，并避免高频 progress 同步写入。
-        paths: ['lyricPreferences','lyricBlur']
     },
 })

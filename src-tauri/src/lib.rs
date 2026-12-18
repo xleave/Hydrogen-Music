@@ -285,8 +285,11 @@ fn snapshot_with_native_position(
         .get("songIds")
         .and_then(Value::as_array)
         .is_some_and(|items| !items.is_empty());
-    let position = if has_tracks { audio.position() } else { 0.0 };
-    object.insert("progress".to_string(), json!(position));
+    if !has_tracks {
+        object.insert("progress".to_string(), json!(0.0));
+    } else if let Some(position) = audio.position() {
+        object.insert("progress".to_string(), json!(position));
+    }
     Some(value)
 }
 
@@ -945,4 +948,33 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Hydrogen Music");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{audio::AudioState, snapshot_with_native_position, PlaybackSnapshotState};
+    use serde_json::json;
+
+    #[test]
+    fn exit_before_audio_restores_keeps_saved_position() {
+        let snapshot = PlaybackSnapshotState::default();
+        let saved = json!({
+            "songIds": ["track:a"],
+            "currentSongId": "track:a",
+            "progress": 72.5,
+        });
+        *snapshot.0.write().unwrap() = Some(saved.clone());
+        let result = snapshot_with_native_position(&snapshot, &AudioState::default());
+        assert_eq!(result, Some(saved));
+    }
+
+    #[test]
+    fn exit_with_an_empty_queue_resets_position() {
+        let snapshot = PlaybackSnapshotState::default();
+        let audio = AudioState::default();
+        assert!(snapshot_with_native_position(&snapshot, &audio).is_none());
+        *snapshot.0.write().unwrap() = Some(json!({ "songIds": [], "progress": 72.5 }));
+        let result = snapshot_with_native_position(&snapshot, &audio).unwrap();
+        assert_eq!(result["progress"], 0.0);
+    }
 }

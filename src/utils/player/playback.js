@@ -1,7 +1,8 @@
 import { markRaw } from 'vue'
 import { convertFileSrc } from '@tauri-apps/api/core'
-import { playerRefs } from './state'
-import { loadLocalLyrics, prepareLyricsForTrackChange, resetLyricAnimation, revealLyrics } from './lyrics'
+import { playerRefs, playerStore } from './state'
+import { noticeOpen } from '../dialog'
+import { loadLocalLyrics, prepareLyricsForTrackChange, resetLyricAnimation } from './lyrics'
 import { PlaybackClock } from './playbackClock.mjs'
 import { trackEndAction } from './playbackOrder.mjs'
 
@@ -21,13 +22,13 @@ const PROGRESS_POLL_INTERVAL_MS = 200
 const NATIVE_STATUS_INTERVAL_MS = 1_000
 const BACKGROUND_PROGRESS_RENDER_INTERVAL_MS = 1_000
 let progressTimer = null
-let statusPending = false
+let progressRevision = 0
 let lastProgressRenderAt = 0
-let sequentialPlaybackEnded = false
 let nextTrackHandler = null
 let playbackCheckpointHandler = null
 let trackRequestId = 0
-let playPending = false
+let loading = false
+let commands = Promise.resolve()
 
 function reportAudioError(source, error) {
   const detail = error instanceof Error ? error.message : String(error)
@@ -49,40 +50,95 @@ function checkpointPlayback() {
   }
 }
 
-function invalidateTrackRequest() {
-  trackRequestId += 1
-  playPending = false
-  return trackRequestId
+// Play, pause and seek run on a blocking pool in the native player. Submit
+// mutations in order, but let a fresh selection supersede a slow decoder.
+function enqueue(operation) {
+  const result = commands.then(operation)
+  commands = result.catch(() => {})
+  return result
+}
+
+function stopSource() {
+  return enqueue(() => windowApi.audioStop()).catch((error) => reportAudioError('audio.stop', error))
+}
+
+function clearMedia() {
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
+  windowApi.clearSystemMedia().catch((error) => reportAudioError('media.clear', error))
 }
 
 class NativeMusic {
   constructor(status) {
     this.clock = new PlaybackClock(status, performance.now())
-    this.loaded = true
     this.looping = false
     this.endHandled = false
+    this.revision = 0
+    this.polling = false
+    this.dragging = false
+    this.pendingVolume = undefined
   }
-  applyStatus(status) {
-    this.clock.apply(status, performance.now())
-    return status
+
+  async command(action, operation, { retryDevice = false, seekTarget } = {}) {
+    const revision = ++this.revision
+    const isCurrent = () => this === currentMusic.value && revision === this.revision
+    stopProgress()
+    try {
+      const status = await enqueue(() => this === currentMusic.value ? operation() : null)
+      if (!isCurrent()) return
+      if (status.ended && seekTarget < this.duration()) {
+        // The song drained while the pointer was down. Honour the user's
+        // target instead of advancing the queue on the late end signal.
+        return getSongUrl(currentIndex.value, playing.value, seekTarget)
+      }
+      this.clock.apply(status, performance.now())
+      if (!this.dragging) progress.value = this.clock.position
+      this.endHandled = Boolean(status.ended)
+      if (this.endHandled && playing.value && action === 'seek') {
+        handleTrackEnd()
+        return
+      }
+      playing.value = this.clock.playing
+      if (action === 'stop') {
+        windowApi.setSystemMediaStopped().catch((error) => reportAudioError('media.stop', error))
+      } else {
+        syncSystemPlayback(status)
+      }
+      if (!this.dragging) {
+        if (playing.value) startProgress()
+        checkpointPlayback()
+      }
+    } catch (error) {
+      if (!isCurrent()) return
+      if (retryDevice && String(error).includes('audio output device faulted')) {
+        return getSongUrl(currentIndex.value, true, progress.value)
+      }
+      reportAudioError('audio.' + action, error)
+      // A rejected seek need not have stopped the native source.
+      const status = await windowApi.audioStatus().catch(() => null)
+      if (!isCurrent()) return
+      if (status) {
+        this.clock.apply(status, performance.now())
+        this.endHandled = Boolean(status.ended)
+      }
+      playing.value = Boolean(status?.playing)
+      if (!this.dragging) {
+        progress.value = this.clock.position
+        if (playing.value) startProgress()
+      }
+      if (!playing.value) syncSystemPlayback({ playing: false, position: this.clock.position })
+    }
   }
-  play() { return windowApi.audioPlay().then((status) => this.applyStatus(status)) }
-  pause() { return windowApi.audioPause().then((status) => this.applyStatus(status)) }
+
   seek(position) {
     if (position === undefined) return this.estimatedPosition()
-    const target = Math.max(0, Math.min(Number(position) || 0, this.duration()))
-    this.endHandled = false
-    windowApi.audioSeek(target).then((status) => {
-      this.applyStatus(status)
-      if (this === currentMusic.value) progress.value = status.position
-      syncSystemPlayback(status)
-      checkpointPlayback()
-    }).catch((error) => {
-      reportAudioError('audio.seek', error)
-      this.sync().then((status) => {
-        if (this === currentMusic.value) progress.value = status.position
-      }).catch(() => {})
-    })
+    const target = this.clock.boundPosition(position)
+    if (this !== currentMusic.value) return target
+    if (this.endHandled) {
+      // Rodio has drained the source. Seeking an empty player is a no-op.
+      getSongUrl(currentIndex.value, false, target)
+    } else {
+      this.command('seek', () => windowApi.audioSeek(target), { seekTarget: target })
+    }
     return target
   }
   duration() { return this.clock.duration }
@@ -93,20 +149,28 @@ class NativeMusic {
   }
   volume(value) {
     if (value === undefined) return volume.value
-    windowApi.audioSetVolume(value).catch((error) => reportAudioError('audio.volume', error))
-    windowApi.setSystemMediaVolume(value).catch((error) => reportAudioError('media.volume', error))
+    if (this !== currentMusic.value) return value
+    // Read the latest slider value only when the write reaches the front.
+    // During a slow write, keep at most one trailing update in the queue.
+    if (this.pendingVolume === undefined) {
+      enqueue(async () => {
+        const target = this.pendingVolume
+        this.pendingVolume = undefined
+        // A replacement source loads with volume.value. Keep the system
+        // control in sync if that setting is still current across the switch.
+        const active = this === currentMusic.value
+        if (!active && target !== volume.value) return
+        await Promise.all([
+          active && windowApi.audioSetVolume(target).catch((error) => reportAudioError('audio.volume', error)),
+          windowApi.setSystemMediaVolume(target).catch((error) => reportAudioError('media.volume', error)),
+        ])
+      })
+    }
+    this.pendingVolume = value
     return value
   }
   loop(value) { if (value === undefined) return this.looping; this.looping = value; return value }
-  state() { return this.loaded ? 'loaded' : 'unloaded' }
-  once(event, handler) { if (event === 'load' && this.loaded) queueMicrotask(handler) }
-  sync() { return windowApi.audioStatus().then((status) => this.applyStatus(status)) }
-  unload() {
-    this.loaded = false
-    if (currentMusic.value !== this) return Promise.resolve()
-    invalidateTrackRequest()
-    return windowApi.audioStop().catch((error) => reportAudioError('audio.stop', error))
-  }
+  state() { return this === currentMusic.value ? 'loaded' : 'unloaded' }
 }
 
 export function registerNextTrackHandler(handler) { nextTrackHandler = handler }
@@ -123,37 +187,39 @@ function shouldRenderProgress() {
 }
 
 export function stopProgress() {
+  progressRevision += 1
   if (progressTimer !== null) clearInterval(progressTimer)
   progressTimer = null
   lastProgressRenderAt = 0
 }
 
-function updateProgress() {
-  if (!playing.value) return
+async function updateProgress() {
   const music = currentMusic.value
-  if (!music) return
+  if (!playing.value || !music) return
   const now = performance.now()
-  const estimatedPosition = music.estimatedPosition(now)
-  if (shouldRenderProgress()) progress.value = estimatedPosition
-  time.value = Math.floor(music.duration())
-  if (statusPending || !music.shouldReconcile(now)) return
-  statusPending = true
-  music.sync().then((status) => {
-    if (music !== currentMusic.value) return
-    const position = Math.min(status.position, status.duration)
-    if (status.ended || shouldRenderProgress()) progress.value = position
-    time.value = Math.floor(status.duration)
+  if (shouldRenderProgress()) progress.value = music.estimatedPosition(now)
+  if (music.polling || !music.shouldReconcile(now)) return
+
+  const revision = progressRevision
+  music.polling = true
+  try {
+    const status = await windowApi.audioStatus()
+    if (revision !== progressRevision || music !== currentMusic.value) return
+    music.clock.apply(status, performance.now())
+    if (status.ended || shouldRenderProgress()) progress.value = music.clock.position
     if (status.ended && !music.endHandled) {
       music.endHandled = true
       handleTrackEnd()
     }
-  }).catch((error) => {
+  } catch (error) {
+    if (revision !== progressRevision || music !== currentMusic.value) return
     stopProgress()
     playing.value = false
+    syncSystemPlayback({ playing: false, position: progress.value })
     reportAudioError('audio.status', error)
-  }).finally(() => {
-    statusPending = false
-  })
+  } finally {
+    music.polling = false
+  }
 }
 
 export function startProgress() {
@@ -167,7 +233,6 @@ function handleTrackEnd() {
   const action = trackEndAction(playMode.value, currentIndex.value, songList.value.length)
   if (action === 'stop') {
     playing.value = false
-    sequentialPlaybackEnded = true
     syncSystemPlayback({ playing: false, position: progress.value })
     checkpointPlayback()
     return
@@ -181,19 +246,31 @@ function handleTrackEnd() {
   nextTrackHandler?.()
 }
 
-export async function play(filePath, autoplay, requestId = trackRequestId) {
-  const status = await windowApi.audioLoad(filePath, autoplay, volume.value, requestId)
+async function loadSource(filePath, requestId, resumeAt) {
+  const initialVolume = volume.value
+  // Load paused. The user can still toggle play while the decoder is busy,
+  // and a discarded load must never start making sound.
+  let status = await windowApi.audioLoad(filePath, false, initialVolume)
   if (requestId !== trackRequestId) return null
+  if (resumeAt > 0 && (!status.duration || resumeAt < status.duration)) {
+    try {
+      status = await enqueue(() => windowApi.audioSeek(resumeAt))
+    } catch (error) {
+      if (requestId === trackRequestId) reportAudioError('audio.resume', error)
+    }
+    if (requestId !== trackRequestId) return null
+  }
   const music = markRaw(new NativeMusic(status))
   music.loop(playMode.value === 2)
   currentMusic.value = music
-  time.value = Math.floor(status.duration)
+  loading = false
+  time.value = music.duration()
+  progress.value = music.clock.position
+  if (initialVolume !== volume.value) music.volume(volume.value)
   updateMediaSession(requestId).catch((error) => reportAudioError('media.metadata', error))
-  playing.value = status.playing
-  playPending = false
-  syncSystemPlayback(status)
-  if (status.playing) startProgress()
-  return music
+  if (playing.value) await music.command('play', () => windowApi.audioPlay())
+  else syncSystemPlayback(status)
+  return music === currentMusic.value ? music : null
 }
 
 export async function updateMediaSession(requestId = trackRequestId) {
@@ -208,14 +285,23 @@ export async function updateMediaSession(requestId = trackRequestId) {
     navigator.mediaSession.metadata = new MediaMetadata(metadata)
   }
 
-  const result = await windowApi.setSystemMediaMetadata({
-    ...metadata,
-    duration: time.value,
-    filePath: track.url,
-  })
-  if (requestId !== trackRequestId || !result?.applied) return false
-
-  const cover = result.coverPath ? convertFileSrc(result.coverPath) : null
+  let coverPath
+  try {
+    const result = await windowApi.setSystemMediaMetadata({
+      ...metadata,
+      duration: time.value,
+      filePath: track.url,
+    })
+    if (!result?.applied) return false
+    coverPath = result.coverPath
+  } catch (error) {
+    if (requestId !== trackRequestId) return false
+    reportAudioError('media.metadata', error)
+    // A desktop media service failure should not hide local artwork.
+    coverPath = await windowApi.getLocalMusicImage(track.url)
+  }
+  if (requestId !== trackRequestId) return false
+  const cover = coverPath ? convertFileSrc(coverPath) : null
   localCoverUrl.value = cover
   if ('mediaSession' in navigator && 'MediaMetadata' in window) {
     if (cover) metadata.artwork = [{ src: cover }]
@@ -224,24 +310,34 @@ export async function updateMediaSession(requestId = trackRequestId) {
   return true
 }
 
-export async function getSongUrl(index, autoplay) {
+export async function getSongUrl(index, autoplay, resumeAt = 0) {
   const track = songList.value?.[index]
   if (!track) return null
   const requestId = ++trackRequestId
-
+  const replacing = loading || currentMusic.value !== null
+  stopProgress()
+  loading = true
+  currentMusic.value = null
+  playing.value = Boolean(autoplay)
+  progress.value = resumeAt
+  time.value = 0
+  localCoverUrl.value = null
+  prepareLyricsForTrackChange()
   loadLocalLyrics(track.url, requestId, () => trackRequestId)
-    .then((applied) => { if (applied) revealLyrics() })
     .catch((error) => reportAudioError('lyrics.load', error))
 
   try {
-    return await play(track.url, autoplay, requestId)
+    if (replacing) await stopSource()
+    else await commands
+    if (requestId !== trackRequestId) return null
+    return await loadSource(track.url, requestId, resumeAt)
   } catch (error) {
     if (requestId === trackRequestId) {
-      playPending = false
-      playing.value = currentMusic.value
-        ? await currentMusic.value.sync().then((status) => status.playing).catch(() => false)
-        : false
+      loading = false
+      playing.value = false
+      clearMedia()
       reportAudioError('audio.load', error)
+      noticeOpen('无法播放「' + (track.name || track.localName || '当前歌曲') + '」，请检查文件或音频设备', 4)
     }
     return null
   }
@@ -251,105 +347,62 @@ export function addSong(id, index, autoplay = false) {
   const list = songList.value || []
   const targetIndex = Number.isInteger(index) ? index : list.findIndex((track) => track.id === id)
   if (!list[targetIndex]) return
-  stopProgress()
-  playPending = autoplay
-  progress.value = 0
-  prepareLyricsForTrackChange()
   currentIndex.value = targetIndex
   songId.value = list[targetIndex].id
-  getSongUrl(targetIndex, autoplay)
+  return getSongUrl(targetIndex, autoplay)
 }
 
 export function startMusic() {
-  if (!currentMusic.value) return
-  if (playMode.value === 0 && currentIndex.value === songList.value.length - 1 && sequentialPlaybackEnded) {
-    sequentialPlaybackEnded = false
-    nextTrackHandler?.()
+  if (playing.value || !currentTrack()) return
+  if (loading) {
+    playing.value = true
     return
   }
-  if (!playing.value && !playPending) {
-    playPending = true
-    const music = currentMusic.value
-    music.play().then((status) => {
-      if (music !== currentMusic.value) return
-      playPending = false
-      playing.value = status.playing
-      syncSystemPlayback(status)
-      if (status.playing) startProgress()
-      checkpointPlayback()
-    }).catch((error) => {
-      playPending = false
-      if (String(error).includes('audio output device faulted')) {
-        getSongUrl(currentIndex.value, true)
-        return
-      }
-      reportAudioError('audio.play', error)
-    })
+  const music = currentMusic.value
+  if (!music) return getSongUrl(currentIndex.value, true, progress.value)
+  if (music.endHandled) {
+    if (playMode.value === 0 && currentIndex.value === songList.value.length - 1) return nextTrackHandler?.()
+    return getSongUrl(currentIndex.value, true)
   }
+  playing.value = true
   resetLyricAnimation(700)
+  return music.command('play', () => windowApi.audioPlay(), { retryDevice: true })
 }
 
 export function pauseMusic() {
-  stopProgress()
-  const hadPendingLoad = playPending
-  if (!playing.value && !hadPendingLoad) return
-
-  invalidateTrackRequest()
+  if (!playing.value) return
   playing.value = false
-
-  if (currentMusic.value) {
-    currentMusic.value.pause()
-      .then((status) => {
-        syncSystemPlayback(status)
-        checkpointPlayback()
-      })
-      .catch((error) => {
-        if (!hadPendingLoad || !String(error).includes('no audio is loaded')) reportAudioError('audio.pause', error)
-      })
-  } else {
-    windowApi.audioStop()
-      .then(() => windowApi.setSystemMediaStopped())
-      .catch((error) => reportAudioError('audio.stop', error))
-  }
+  return currentMusic.value?.command('pause', () => windowApi.audioPause())
 }
 
 export async function stopMusic() {
-  stopProgress()
-  const hadPendingLoad = playPending
-  invalidateTrackRequest()
   playing.value = false
   progress.value = 0
-
-  try {
-    if (currentMusic.value) {
-      try {
-        const paused = await windowApi.audioPause()
-        currentMusic.value.applyStatus(paused)
-      } catch (error) {
-        if (!hadPendingLoad || !String(error).includes('no audio is loaded')) throw error
-      }
-
-      try {
-        const reset = await windowApi.audioSeek(0)
-        currentMusic.value.applyStatus(reset)
-        currentMusic.value.endHandled = false
-        progress.value = reset.position
-      } catch (error) {
-        if (!String(error).includes('no audio is loaded')) throw error
-      }
-    } else {
-      await windowApi.audioStop()
-    }
-  } catch (error) {
-    reportAudioError('audio.stop-state', error)
-  } finally {
-    try {
-      await windowApi.setSystemMediaStopped()
-    } catch (error) {
-      reportAudioError('media.stop', error)
-    }
+  const music = currentMusic.value
+  if (!music || music.endHandled) {
+    clearPlayback()
     checkpointPlayback()
+    return
   }
+  await music.command('stop', async () => {
+    await windowApi.audioPause()
+    return windowApi.audioSeek(0)
+  })
+}
+
+export function clearPlayback() {
+  ++trackRequestId
+  stopProgress()
+  loading = false
+  currentMusic.value = null
+  playing.value = false
+  progress.value = 0
+  time.value = 0
+  localCoverUrl.value = null
+  playerStore.clearLyrics()
+  playerRefs.playerChangeSong.value = false
+  clearMedia()
+  return stopSource()
 }
 
 export function changeProgress(toTime) {
@@ -357,12 +410,20 @@ export function changeProgress(toTime) {
   resetLyricAnimation()
   progress.value = currentMusic.value.seek(toTime)
 }
-export function changeProgressByDragStart() { stopProgress() }
-export function changeProgressByDragEnd(toTime) { changeProgress(toTime); if (playing.value) startProgress() }
-export function disposePlayback() {
+export function changeProgressByDragStart() {
+  // Ignore older seeks. Media keys can still change play state while dragging.
+  if (!currentMusic.value) return
+  currentMusic.value.revision += 1
+  currentMusic.value.dragging = true
   stopProgress()
-  invalidateTrackRequest()
-  currentMusic.value?.unload()
+}
+export function changeProgressByDragEnd(toTime) {
+  if (!currentMusic.value) return
+  currentMusic.value.dragging = false
+  changeProgress(toTime)
+}
+export function disposePlayback() {
+  clearPlayback()
   nextTrackHandler = null
   playbackCheckpointHandler = null
 }

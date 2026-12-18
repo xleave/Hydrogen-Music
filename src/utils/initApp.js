@@ -20,23 +20,13 @@ let pendingSettingsPayload = null
 let settingsSaveTimer = null
 let settingsSaveLoop = null
 let settingsInitialized = false
+let settingsLoadRevision = 0
 
 function folderSignature(folders) {
   return [...(folders || [])]
     .map((folder) => String(folder))
     .sort()
     .join('\u0000')
-}
-
-function invalidateLocalLibrary() {
-  localStore.localDirectoryTree = null
-  localStore.localMusicList = null
-  localStore.localMusicClassify = null
-  localStore.libraryRevision = null
-  localStore.currentSelectedInfo = null
-  localStore.currentSelectedSongs = null
-  localStore.currentSelectedFilePicUrl = null
-  localStore.detailRequestId += 1
 }
 
 export function resetSettingsPersistence() {
@@ -92,8 +82,9 @@ export function flushSettings() {
 }
 
 export async function initSettings(initialSettings) {
+  const loadRevision = ++settingsLoadRevision
   const settings = arguments.length ? initialSettings : await windowApi.getSettings()
-  if (!settings) return null
+  if (!settings || loadRevision !== settingsLoadRevision) return null
 
   lyricSize.value = settings.music.lyricSize
   tlyricSize.value = settings.music.tlyricSize
@@ -107,19 +98,21 @@ export async function initSettings(initialSettings) {
   localStore.quitApp = settings.other.quitApp
   settingsInitialized = true
 
-  if (rootsChanged) invalidateLocalLibrary()
+  if (rootsChanged || !nextFolders.length) {
+    windowApi.invalidateLibraryRequests()
+    localStore.clearLibraryData()
+  }
   if (nextFolders.length && (rootsChanged || !localStore.localDirectoryTree)) {
     if (!rootsChanged && !localStore.localDirectoryTree) {
       await windowApi.getCachedLibrary({ type: 'local' })
         .catch((error) => console.error('[library cache]', error))
+      if (loadRevision !== settingsLoadRevision) return null
     }
     // Always reconcile with the filesystem in the background. The SQLite
     // metadata index makes unchanged tracks cheap, while a valid snapshot lets
     // the UI and pending playback restore become usable immediately.
     scanMusic({ type: 'local', refresh: rootsChanged })
   }
-  if (!nextFolders.length) invalidateLocalLibrary()
-
   insertCustomFontStyle(settings.other.customFont)
   windowApi.registerShortcuts(settings.shortcuts || [], Boolean(settings.other.globalShortcuts))
     .catch((error) => console.error('[shortcuts.register]', error))
