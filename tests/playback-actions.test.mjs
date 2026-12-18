@@ -358,3 +358,28 @@ test('failed system media updates fall back to local covers without reviving sta
   assert.equal(refs.localCoverUrl.value, 'cover-B')
   assert.deepEqual(errors, ['media.metadata', 'media.metadata'])
 })
+
+test('pausing with a media key during a drag preserves the target until release', async (t) => {
+  const { player, refs, api } = await setup(t)
+  await player.addSong('A', 0, true)
+  refs.progress.value = 66
+  player.changeProgressByDragStart()
+  await player.pauseMusic()
+  player.changeProgressByDragEnd(refs.progress.value)
+  await settle()
+  assert.equal((await api.audioStatus()).position, 66)
+  assert.equal(refs.playing.value, false)
+})
+
+test('resuming with a media key during a drag waits for release before polling', async (t) => {
+  const { player, refs, api } = await setup(t)
+  await player.addSong('A', 0, false)
+  refs.progress.value = 42
+  player.changeProgressByDragStart()
+  await player.startMusic()
+  assert.equal(refs.progress.value, 42)
+  player.changeProgressByDragEnd(refs.progress.value)
+  await settle()
+  assert.equal((await api.audioStatus()).position, 42)
+  assert.equal(refs.playing.value, true)
+})

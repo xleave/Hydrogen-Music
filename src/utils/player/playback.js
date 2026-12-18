@@ -74,6 +74,7 @@ class NativeMusic {
     this.endHandled = false
     this.revision = 0
     this.polling = false
+    this.dragging = false
     this.pendingVolume = undefined
   }
 
@@ -90,7 +91,7 @@ class NativeMusic {
         return getSongUrl(currentIndex.value, playing.value, seekTarget)
       }
       this.clock.apply(status, performance.now())
-      progress.value = this.clock.position
+      if (!this.dragging) progress.value = this.clock.position
       this.endHandled = Boolean(status.ended)
       if (this.endHandled && playing.value && action === 'seek') {
         handleTrackEnd()
@@ -102,8 +103,10 @@ class NativeMusic {
       } else {
         syncSystemPlayback(status)
       }
-      if (playing.value) startProgress()
-      checkpointPlayback()
+      if (!this.dragging) {
+        if (playing.value) startProgress()
+        checkpointPlayback()
+      }
     } catch (error) {
       if (!isCurrent()) return
       if (retryDevice && String(error).includes('audio output device faulted')) {
@@ -117,10 +120,12 @@ class NativeMusic {
         this.clock.apply(status, performance.now())
         this.endHandled = Boolean(status.ended)
       }
-      progress.value = this.clock.position
       playing.value = Boolean(status?.playing)
-      if (playing.value) startProgress()
-      else syncSystemPlayback({ playing: false, position: progress.value })
+      if (!this.dragging) {
+        progress.value = this.clock.position
+        if (playing.value) startProgress()
+      }
+      if (!playing.value) syncSystemPlayback({ playing: false, position: this.clock.position })
     }
   }
 
@@ -406,11 +411,17 @@ export function changeProgress(toTime) {
   progress.value = currentMusic.value.seek(toTime)
 }
 export function changeProgressByDragStart() {
-  // Ignore a previous seek's reply while the pointer owns the displayed position.
-  if (currentMusic.value) currentMusic.value.revision += 1
+  // Ignore older seeks. Media keys can still change play state while dragging.
+  if (!currentMusic.value) return
+  currentMusic.value.revision += 1
+  currentMusic.value.dragging = true
   stopProgress()
 }
-export function changeProgressByDragEnd(toTime) { changeProgress(toTime) }
+export function changeProgressByDragEnd(toTime) {
+  if (!currentMusic.value) return
+  currentMusic.value.dragging = false
+  changeProgress(toTime)
+}
 export function disposePlayback() {
   clearPlayback()
   nextTrackHandler = null

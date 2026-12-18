@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 const props = defineProps({
   modelValue: { type: Number, default: 0 },
@@ -58,6 +58,10 @@ function startDrag(event) {
   window.addEventListener('blur', stopDrag)
 }
 
+// Changing the source resets its duration before the new decoder starts.
+watch(() => props.max, (max) => {
+  if (!(max > 0)) stopDrag()
+})
 onBeforeUnmount(stopDrag)
 </script>
 
