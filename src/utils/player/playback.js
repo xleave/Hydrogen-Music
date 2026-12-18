@@ -74,6 +74,7 @@ class NativeMusic {
     this.endHandled = false
     this.revision = 0
     this.polling = false
+    this.pendingVolume = undefined
   }
 
   async command(action, operation, { retryDevice = false, seekTarget } = {}) {
@@ -125,7 +126,7 @@ class NativeMusic {
 
   seek(position) {
     if (position === undefined) return this.estimatedPosition()
-    const target = Math.max(0, Math.min(Number(position) || 0, this.duration()))
+    const target = this.clock.boundPosition(position)
     if (this !== currentMusic.value) return target
     if (this.endHandled) {
       // Rodio has drained the source. Seeking an empty player is a no-op.
@@ -143,8 +144,24 @@ class NativeMusic {
   }
   volume(value) {
     if (value === undefined) return volume.value
-    windowApi.audioSetVolume(value).catch((error) => reportAudioError('audio.volume', error))
-    windowApi.setSystemMediaVolume(value).catch((error) => reportAudioError('media.volume', error))
+    if (this !== currentMusic.value) return value
+    // Read the latest slider value only when the write reaches the front.
+    // During a slow write, keep at most one trailing update in the queue.
+    if (this.pendingVolume === undefined) {
+      enqueue(async () => {
+        const target = this.pendingVolume
+        this.pendingVolume = undefined
+        // A replacement source loads with volume.value. Keep the system
+        // control in sync if that setting is still current across the switch.
+        const active = this === currentMusic.value
+        if (!active && target !== volume.value) return
+        await Promise.all([
+          active && windowApi.audioSetVolume(target).catch((error) => reportAudioError('audio.volume', error)),
+          windowApi.setSystemMediaVolume(target).catch((error) => reportAudioError('media.volume', error)),
+        ])
+      })
+    }
+    this.pendingVolume = value
     return value
   }
   loop(value) { if (value === undefined) return this.looping; this.looping = value; return value }
@@ -230,7 +247,7 @@ async function loadSource(filePath, requestId, resumeAt) {
   // and a discarded load must never start making sound.
   let status = await windowApi.audioLoad(filePath, false, initialVolume)
   if (requestId !== trackRequestId) return null
-  if (resumeAt > 0 && resumeAt < status.duration) {
+  if (resumeAt > 0 && (!status.duration || resumeAt < status.duration)) {
     try {
       status = await enqueue(() => windowApi.audioSeek(resumeAt))
     } catch (error) {
@@ -263,14 +280,23 @@ export async function updateMediaSession(requestId = trackRequestId) {
     navigator.mediaSession.metadata = new MediaMetadata(metadata)
   }
 
-  const result = await windowApi.setSystemMediaMetadata({
-    ...metadata,
-    duration: time.value,
-    filePath: track.url,
-  })
-  if (requestId !== trackRequestId || !result?.applied) return false
-
-  const cover = result.coverPath ? convertFileSrc(result.coverPath) : null
+  let coverPath
+  try {
+    const result = await windowApi.setSystemMediaMetadata({
+      ...metadata,
+      duration: time.value,
+      filePath: track.url,
+    })
+    if (!result?.applied) return false
+    coverPath = result.coverPath
+  } catch (error) {
+    if (requestId !== trackRequestId) return false
+    reportAudioError('media.metadata', error)
+    // A desktop media service failure should not hide local artwork.
+    coverPath = await windowApi.getLocalMusicImage(track.url)
+  }
+  if (requestId !== trackRequestId) return false
+  const cover = coverPath ? convertFileSrc(coverPath) : null
   localCoverUrl.value = cover
   if ('mediaSession' in navigator && 'MediaMetadata' in window) {
     if (cover) metadata.artwork = [{ src: cover }]
@@ -379,7 +405,11 @@ export function changeProgress(toTime) {
   resetLyricAnimation()
   progress.value = currentMusic.value.seek(toTime)
 }
-export function changeProgressByDragStart() { stopProgress() }
+export function changeProgressByDragStart() {
+  // Ignore a previous seek's reply while the pointer owns the displayed position.
+  if (currentMusic.value) currentMusic.value.revision += 1
+  stopProgress()
+}
 export function changeProgressByDragEnd(toTime) { changeProgress(toTime) }
 export function disposePlayback() {
   clearPlayback()

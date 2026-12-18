@@ -49,7 +49,7 @@ function stopDrag() {
 }
 
 function startDrag(event) {
-  if (event.button !== 0) return
+  if (event.button !== 0 || !(props.max > 0)) return
   event.preventDefault()
   dragging.value = true
   updateFromPointer(event)

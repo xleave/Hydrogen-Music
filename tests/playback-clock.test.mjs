@@ -3,6 +3,17 @@ import test from 'node:test'
 
 import { PlaybackClock } from '../src/utils/player/playbackClock.mjs'
 
+test('an unknown duration preserves elapsed time without continuously polling for the end', () => {
+  const clock = new PlaybackClock({ position: 12, duration: 0, playing: true }, 0)
+  assert.equal(clock.estimate(1_500), 13.5)
+  assert.equal(clock.needsEndConfirmation(1_500, 0.2), false)
+  assert.equal(clock.boundPosition(27), 27)
+  assert.equal(clock.boundPosition(-1), 0)
+  clock.apply({ position: 15, duration: 16, playing: true }, 3_000)
+  assert.equal(clock.estimate(5_000), 16)
+  assert.equal(clock.boundPosition(27), 16)
+})
+
 test('playing position advances locally between native reconciliations', () => {
   const clock = new PlaybackClock({ position: 12, duration: 240, playing: true, ended: false }, 1_000)
 

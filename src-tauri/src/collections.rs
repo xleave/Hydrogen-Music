@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::RwLock;
 use tauri::{AppHandle, State};
 
@@ -70,8 +71,7 @@ fn playlist_number(id: &str) -> Option<u64> {
         .filter(|id| *id > 0)
 }
 
-pub fn sanitize(value: Value) -> Collections {
-    let requested = serde_json::from_value::<Collections>(value).unwrap_or_default();
+fn sanitize(requested: Collections) -> Collections {
     let mut used_ids = HashSet::new();
     let mut highest_id = 0;
     let playlists = requested
@@ -109,20 +109,92 @@ pub fn sanitize(value: Value) -> Collections {
     }
 }
 
+fn valid_track_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.chars().count() <= MAX_TRACK_ID_CHARS
+}
+
+fn valid_tracks(ids: &[String]) -> bool {
+    ids.len() <= MAX_TRACKS_PER_PLAYLIST && ids.iter().all(|id| valid_track_id(id))
+}
+
+fn validate(requested: &Collections) -> Result<(), String> {
+    if requested.version != 1
+        || requested.playlists.len() > MAX_PLAYLISTS
+        || !valid_tracks(&requested.favorite_track_ids)
+    {
+        return Err("invalid collections or size limit exceeded".to_string());
+    }
+    let mut seen = HashSet::new();
+    for playlist in &requested.playlists {
+        let id = playlist.id.trim();
+        if playlist_number(id).is_none()
+            || id.chars().count() > MAX_PLAYLIST_ID_CHARS
+            || !seen.insert(id)
+            || playlist.name.chars().count() > MAX_PLAYLIST_NAME_CHARS
+            || !valid_tracks(&playlist.track_ids)
+        {
+            return Err("invalid or duplicate playlist".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn decode(raw: &Value) -> Result<Collections, String> {
+    let requested = Collections::deserialize(raw).map_err(|error| error.to_string())?;
+    validate(&requested)?;
+    Ok(sanitize(requested))
+}
+
+// Recovery is only for an existing file. Never accept partial input from IPC.
+fn recover(raw: &Value) -> Collections {
+    let ids = |value: &Value| {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let playlists = raw["playlists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some(Playlist {
+                id: item["id"].as_str()?.to_owned(),
+                name: item["name"].as_str().unwrap_or_default().to_owned(),
+                track_ids: ids(&item["trackIds"]),
+            })
+        })
+        .collect();
+    sanitize(Collections {
+        version: 1,
+        next_playlist_id: raw["nextPlaylistId"].as_u64().unwrap_or(1),
+        favorite_track_ids: ids(&raw["favoriteTrackIds"]),
+        playlists,
+    })
+}
+
 pub fn load(app: &AppHandle) -> Result<Collections, String> {
-    let raw = storage::read_json_with_limit(
-        app,
-        "collections.json",
-        serde_json::to_value(Collections::default()).map_err(|error| error.to_string())?,
-        MAX_COLLECTIONS_BYTES as u64,
-    )?;
-    let collections = sanitize(raw);
-    storage::write_json(
-        app,
-        "collections.json",
-        &serde_json::to_value(&collections).map_err(|error| error.to_string())?,
-    )?;
-    Ok(collections)
+    let limit = MAX_COLLECTIONS_BYTES as u64;
+    let raw = storage::read_optional_json_with_limit(app, "collections.json", limit)?;
+    let Some(raw) = raw else {
+        return Ok(Collections::default());
+    };
+    match decode(&raw) {
+        Ok(collections) => Ok(collections),
+        Err(error) => {
+            // Keep a copy before a subsequent user edit replaces the original.
+            // Repeated launches of the same file share a recovery copy.
+            let mut hash = DefaultHasher::new();
+            hash.write(&serde_json::to_vec(&raw).map_err(|error| error.to_string())?);
+            let backup = format!("collections.recovery-{:016x}.json", hash.finish());
+            storage::write_json(app, &backup, &raw)?;
+            eprintln!("[collections] {error}; saved original data to {backup}");
+            Ok(recover(&raw))
+        }
+    }
 }
 
 #[tauri::command]
@@ -145,34 +217,37 @@ pub async fn save_collections(
         return Err("collections payload is too large".to_string());
     }
     let raw: Value = serde_json::from_str(&collections).map_err(|error| error.to_string())?;
-    let value = sanitize(raw);
+    let value = decode(&raw)?;
+    let data = serde_json::to_value(&value).map_err(|error| error.to_string())?;
+    // storage::write_json uses pretty JSON. Its output must fit the read limit.
+    let file_size = serde_json::to_vec_pretty(&data)
+        .map_err(|error| error.to_string())?
+        .len();
+    if file_size > MAX_COLLECTIONS_BYTES {
+        return Err("collections file is too large".to_string());
+    }
+    write_json_async(app, persistence.0.clone(), "collections.json", data).await?;
     *state.0.write().map_err(|error| error.to_string())? = value.clone();
-    write_json_async(
-        app,
-        persistence.0.clone(),
-        "collections.json",
-        serde_json::to_value(&value).map_err(|error| error.to_string())?,
-    )
-    .await?;
     Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize;
+    use super::{decode, recover};
     use serde_json::json;
 
     #[test]
     fn preserves_playlist_order_and_deduplicates_track_ids() {
-        let value = sanitize(json!({
-            "version": 9,
+        let value = decode(&json!({
+            "version": 1,
             "nextPlaylistId": 1,
             "favoriteTrackIds": ["track:a", "track:a", "track:b"],
             "playlists": [
                 {"id": "playlist:4", "name": "  驾车  ", "trackIds": ["track:b", "track:a", "track:b"]},
                 {"id": "playlist:2", "name": "安静", "trackIds": ["track:c"]}
             ]
-        }));
+        }))
+        .unwrap();
         let encoded = serde_json::to_value(value).unwrap();
 
         assert_eq!(encoded["version"], 1);
@@ -184,5 +259,44 @@ mod tests {
             json!(["track:b", "track:a"])
         );
         assert_eq!(encoded["playlists"][1]["id"], "playlist:2");
+    }
+
+    #[test]
+    fn damaged_playlist_does_not_discard_other_playlists_or_favorites() {
+        let raw = json!({
+            "version": 1,
+            "nextPlaylistId": 2,
+            "favoriteTrackIds": ["track:a", "track:b"],
+            "playlists": [
+                {"id": "playlist:1", "name": "one", "trackIds": null},
+                {"id": "playlist:2", "name": "two", "trackIds": ["track:b"]}
+            ]
+        });
+        assert!(decode(&raw).is_err());
+        let restored = recover(&raw);
+        assert_eq!(restored.favorite_track_ids, ["track:a", "track:b"]);
+        assert_eq!(restored.playlists.len(), 2);
+        assert!(restored.playlists[0].track_ids.is_empty());
+        assert_eq!(restored.playlists[1].track_ids, ["track:b"]);
+        assert_eq!(restored.next_playlist_id, 3);
+    }
+
+    #[test]
+    fn invalid_snapshots_cannot_clear_or_silently_truncate_collections() {
+        assert!(decode(&json!({})).is_err());
+        let item = json!({"id": "playlist:1", "name": "one", "trackIds": []});
+        let mut raw = json!({
+            "version": 1, "nextPlaylistId": 2, "favoriteTrackIds": [],
+            "playlists": [item, item]
+        });
+        assert!(decode(&raw).is_err());
+        raw["playlists"] = json!([]);
+        raw["favoriteTrackIds"] = json!(["x".repeat(257)]);
+        assert!(decode(&raw).is_err());
+        raw["favoriteTrackIds"] = json!([]);
+        assert!(decode(&raw).is_ok());
+        raw["version"] = json!(9);
+        assert!(decode(&raw).is_err());
+        assert_eq!(recover(&raw).version, 1);
     }
 }

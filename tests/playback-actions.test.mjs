@@ -243,3 +243,118 @@ test('legacy preferences restore only validated lyric settings, never an old pla
   assert.equal(state.songList, null)
   assert.equal(state.playing, false)
 })
+
+test('an earlier seek cannot replace the next drag target before mouseup', async (t) => {
+  const { player, refs, api } = await setup(t)
+  const gate = Promise.withResolvers()
+  const targets = []
+  const seek = api.audioSeek
+  api.audioSeek = async (target) => {
+    targets.push(target)
+    if (targets.length === 1) await gate.promise
+    return seek(target)
+  }
+  await player.addSong('A', 0, true)
+  player.changeProgress(10)
+  await settle()
+  refs.progress.value = 66
+  player.changeProgressByDragStart()
+  gate.resolve()
+  await settle()
+  assert.equal(refs.progress.value, 66)
+  player.changeProgressByDragEnd(refs.progress.value)
+  await settle()
+  assert.deepEqual(targets, [10, 66])
+})
+
+test('volume changes coalesce while a write is pending and the final mute wins', async (t) => {
+  const gate = Promise.withResolvers()
+  const native = []
+  const system = []
+  const { player } = await setup(t, {
+    async audioSetVolume(value) {
+      if (value === 0.8) await gate.promise
+      native.push(value)
+    },
+    async setSystemMediaVolume(value) { system.push(value) },
+  })
+  const music = await player.addSong('A', 0, true)
+  music.volume(0.7)
+  music.volume(0.8)
+  await settle()
+  music.volume(0.5)
+  await settle()
+  music.volume(0)
+  await settle()
+  assert.deepEqual(native, [])
+  gate.resolve()
+  await settle()
+  assert.deepEqual(native, [0.8, 0])
+  assert.deepEqual(system, [0.8, 0])
+})
+
+test('switching tracks waits for an active volume write and discards stale writes', async (t) => {
+  const gate = Promise.withResolvers()
+  const calls = []
+  const system = []
+  const { player, refs } = await setup(t, {
+    async audioSetVolume(value) {
+      await gate.promise
+      calls.push(value)
+    },
+    async audioStop() { calls.push('stop') },
+    async setSystemMediaVolume(value) { system.push(value) },
+  })
+  const first = await player.addSong('A', 0, false)
+  first.volume(0.8)
+  await settle()
+  refs.volume.value = 0.5
+  first.volume(refs.volume.value)
+  const next = player.addSong('B', 1, false)
+  gate.resolve()
+  await next
+  first.volume(0.1)
+  await settle()
+  assert.deepEqual(calls, [0.8, 'stop'])
+  assert.deepEqual(system, [0.8, 0.5])
+})
+
+test('unknown duration preserves elapsed playback time, seeks and restored positions', async (t) => {
+  const seeks = []
+  const { player, refs } = await setup(t, {
+    async audioLoad() { return { ...status(), duration: 0 } },
+    async audioPlay() { return { ...status(true), duration: 0 } },
+    async audioStatus() { return { ...status(true, 12), duration: 0 } },
+    async audioSeek(target) {
+      seeks.push(target)
+      return { ...status(false, target), duration: 0 }
+    },
+  })
+  const music = await player.addSong('A', 0, true)
+  music.clock.syncedAt -= 3000
+  player.startProgress()
+  await settle()
+  assert.equal(refs.progress.value, 12)
+  player.changeProgress(15)
+  await settle()
+  await player.getSongUrl(0, false, 73)
+  assert.deepEqual(seeks, [15, 73])
+  assert.equal(refs.progress.value, 73)
+})
+
+test('failed system media updates fall back to local covers without reviving stale artwork', async (t) => {
+  const lateCover = Promise.withResolvers()
+  const { player, refs, errors } = await setup(t, {
+    async setSystemMediaMetadata() { throw new Error('media service unavailable') },
+    async getLocalMusicImage(path) { return path === 'A' ? lateCover.promise : 'cover-B' },
+  })
+  await player.addSong('A', 0, true)
+  await settle()
+  await player.addSong('B', 1, true)
+  await settle()
+  assert.equal(refs.localCoverUrl.value, 'cover-B')
+  lateCover.resolve('cover-A')
+  await settle()
+  assert.equal(refs.localCoverUrl.value, 'cover-B')
+  assert.deepEqual(errors, ['media.metadata', 'media.metadata'])
+})

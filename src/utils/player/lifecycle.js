@@ -1,6 +1,8 @@
 import { watch } from 'vue'
 import { playerRefs, otherStore } from './state'
 import { flushSettings } from '../initApp'
+import pinia from '../../store/pinia'
+import { useCollectionStore } from '../../store/collectionStore'
 import { changeProgress, changeProgressByDragEnd, changeProgressByDragStart, pauseMusic, registerPlaybackCheckpointHandler, startMusic, stopMusic, stopProgress } from './playback'
 import { applyPlayMode, playLast, playNext, savePlaylist } from './playlist'
 
@@ -12,7 +14,7 @@ function isInside(target, selector) {
 }
 
 async function flushApplicationState() {
-  const results = await Promise.allSettled([savePlaylist(), flushSettings()])
+  const results = await Promise.allSettled([savePlaylist(), flushSettings(), useCollectionStore(pinia).flush()])
   for (const result of results) {
     if (result.status === 'rejected') console.error('[lifecycle flush]', result.reason)
   }
@@ -27,7 +29,7 @@ function handleSystemMediaControl(command) {
     case 'next': playNext(); break
     case 'previous': playLast(); break
     case 'seek': changeProgress(command.value); break
-    case 'seekBy': changeProgress(Math.max(0, Math.min(currentMusic.value?.duration() || 0, progress.value + command.value))); break
+    case 'seekBy': changeProgress(progress.value + command.value); break
     case 'volume':
       volume.value = Math.max(0, Math.min(1, command.value))
       savePlaylist().catch((error) => console.error('[playlist checkpoint after volume]', error))
@@ -63,7 +65,7 @@ export function initializePlayerLifecycle() {
   })
 
   const onMouseDown = (event) => {
-    if (event.button === 0 && currentMusic.value && event.target instanceof Element && event.target.closest('[data-player-progress]')) {
+    if (event.button === 0 && currentMusic.value?.duration() > 0 && event.target instanceof Element && event.target.closest('[data-player-progress]')) {
       changeProgressByDragStart()
       draggingMusic = currentMusic.value
     }
@@ -106,8 +108,7 @@ export function initializePlayerLifecycle() {
     windowApi.musicProcessControl((event, mode) => {
       if (!currentMusic.value) return
       const delta = mode === 'forward' ? 3 : -3
-      const target = Math.max(0, Math.min(currentMusic.value.duration(), progress.value + delta))
-      changeProgress(target)
+      changeProgress(progress.value + delta)
     }),
     windowApi.beforeTrayHide(flushApplicationState),
     windowApi.beforeQuit(flushApplicationState),

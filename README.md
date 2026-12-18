@@ -1,117 +1,68 @@
 # Hydrogen Music
 
-Hydrogen Music 是由 **xleave** 维护的本地桌面音乐播放器，当前版本为 **0.8.0**。应用使用 Vue 3 保留既有播放器视觉风格，以 Tauri 2 和 Rust 提供本地目录扫描、原生音频播放、音频元数据读取、封面与歌词加载、MPRIS 系统媒体控制、设置保存和桌面打包能力。
+Hydrogen Music **0.8.8** 是由 [xleave](https://github.com/xleave) 维护的本地桌面音乐播放器。界面使用 Vue 3，Tauri 2 和 Rust 负责扫描音乐库、读取标签和原生播放。无需登录，音乐文件、封面、歌词和播放记录均留在本机。
 
-应用启动后直接进入本地音乐界面，不需要账号、登录、Cookie、Token 或权限鉴定。项目不包含网易云音乐、云盘、在线搜索、在线推荐、在线播放、音乐下载、在线视频和自动更新功能，也不会启动本地 HTTP 服务。
+## 安装
 
-## 功能
+正式版见 [Releases](https://github.com/xleave/Hydrogen-Music/releases)。试用分支改动时，登录 GitHub，在 [Hydrogen Music CI](https://github.com/xleave/Hydrogen-Music/actions/workflows/rust-local-player.yml) 选择对应提交的成功构建，从 **Artifacts** 下载并解压测试包。
 
-- 添加一个或多个本地音乐目录并递归扫描
-- 按文件夹、专辑和歌手浏览音乐
-- 读取标题、歌手、专辑、年份、流派、时长、码率、采样率和位深
-- 读取音频文件中的内嵌封面
-- 读取音频文件中的内嵌歌词
-- 加载音频旁同名的 UTF-8 `.lrc` 文件
-- 保存播放队列、播放位置、音量、播放模式和应用设置
-- 支持顺序播放、列表循环、单曲循环和随机播放
-- 通过 Tauri 本地资源协议播放文件
-- 在 GitHub Actions 中构建 Fedora 42 x86_64 RPM
+| 平台 | 构建产物 | 安装方法 |
+| --- | --- | --- |
+| Fedora 43 x86_64 | `hydrogen-music-fedora-rpm` | 在解压目录执行 `sudo dnf install "./Hydrogen Music-0.8.8-1.x86_64.rpm"` |
+| Windows x64 | `hydrogen-music-windows-nsis` | 运行 `Hydrogen Music_0.8.8_x64-setup.exe` |
 
-歌词读取顺序：
+测试包与正式版共用应用标识和本地数据。替换同版本程序前请先从托盘退出。若已安装相同版本和发行号的 RPM，将上述命令中的 `install` 改为 `reinstall`。
 
-1. 音频文件内嵌歌词
-2. 同目录、同文件名的 `.lrc` 文件
+## 使用
 
-```text
-Music/
-├── Example.flac
-└── Example.lrc
+在「设置」的「本地目录」中添加音乐文件夹，返回音乐库后等待递归扫描完成。可按文件夹、专辑或歌手浏览，双击歌曲开始播放。支持收藏、自建歌单、顺序播放、列表循环、单曲循环和随机播放。退出后保留队列、播放位置、音量和播放模式。
+
+- **歌词** 优先读取音频内嵌歌词，再查找同目录下同名的 UTF-8 歌词文件，例如 `Example.flac` 和 `Example.lrc`。缺少歌词时不会联网搜索。
+- **格式** 扫描器识别 `mp3`、`flac`、`wav`、`aac`、`m4a`、`ogg`、`opus`、`wma`、`ape`、`alac`、`aiff`、`mp2`、`mpc`、`wv` 和 `speex`。无法读取标签时按文件名入库。实际播放取决于 Rodio 和 Symphonia 对文件容器及编码的支持。
+- **媒体控制** Linux 通过 MPRIS 接入系统播放器控件，Windows 使用系统媒体控件。
+
+## 开发与打包
+
+安装 Node.js 24、Rust stable 和对应平台的 [Tauri 2 开发依赖](https://v2.tauri.app/start/prerequisites/)。Windows 需要 MSVC C++ 构建工具和 WebView2。Fedora 43 可用以下命令安装系统依赖。
+
+```bash
+sudo dnf install nodejs npm gcc gcc-c++ make curl wget file \
+  webkit2gtk4.1-devel openssl-devel alsa-lib-devel \
+  libappindicator-gtk3-devel librsvg2-devel libxdo-devel rpm-build patchelf
 ```
 
-没有歌词时保持无歌词状态，不访问网络歌词源。
-
-## 支持格式
-
-音乐库扫描器识别：
-
-`mp3`、`flac`、`wav`、`aac`、`m4a`、`ogg`、`opus`、`wma`、`ape`、`alac`、`aiff`、`mp2`、`mpc`、`wv`、`speex`
-
-Rust 后端负责解析 MP3/ID3、FLAC/Vorbis Comments、MP4/iTunes、OGG、Opus、WAV/RIFF、AIFF、APE、MPC 和 WavPack 元数据。无法读取标签时仍会使用文件名加入音乐库。
-
-最终解码能力由操作系统 WebView 的媒体支持决定。MP3、FLAC、WAV、AAC/M4A、OGG 和 Opus 是优先支持格式。
-
-## 项目结构
-
-- `src/`：本地音乐界面、播放器和 Tauri 调用适配
-- `src-tauri/`：Rust 目录扫描、标签解析、歌词读取和本地持久化
-- `.github/workflows/`：前端检查、Rust 检查和 Fedora RPM 构建
-
-## 架构与优化
-
-当前版本围绕纯本地播放完成了以下调整：
-
-- 删除账号登录、Cookie 鉴权和登录路由
-- 删除网易云 API、云盘、推荐、搜索、收藏和下载模块
-- 删除在线音乐视频和远程封面地址
-- 启动路径固定进入本地音乐库
-- 使用稳定文件路径生成本地歌曲标识
-- 扫描、标签、封面和歌词处理全部在本机完成
-- 统一前端、Tauri 和 Rust 版本号为 `0.8.0`
-- GitHub Actions 使用 Node.js 24，并在 Fedora 42 环境生成 RPM
-
-播放器核心按职责拆分为播放控制、播放队列、歌词、时间格式化和生命周期管理模块。全局事件与播放进度调度具备明确的注册、取消和热更新清理流程，避免重复监听和残留定时任务。
-
-面向大型本地音乐库，歌曲列表使用虚拟滚动；播放队列仅持久化歌曲标识和播放索引，并在扫描完成后从本地元数据重建，减少 JSON 序列化、IPC 传输和磁盘写入。歌词渲染使用 Vue 样式绑定和二分定位当前行，不再逐行直接修改 DOM。
-
-Rust 后端在内存中缓存设置并在修改时同步落盘，窗口关闭判断不再重复读取配置文件。前端未捕获异常会写入应用日志目录的 `frontend-errors.log`，Rust panic 会写入同目录的 `crash.log`，便于定位静默失败。
-
-## 开发
-
-环境要求：
-
-- Node.js 24
-- Rust stable
-- 当前系统对应的 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)
+在仓库根目录运行开发版。
 
 ```bash
 npm ci
 npm run start
 ```
 
-执行前端构建和 Rust 检查：
+关闭开发版后，可在同一目录运行测试和构建检查。
 
 ```bash
+npm test
 npm run build
 cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-## Fedora RPM
+| 本机平台 | 打包命令 | 输出目录 |
+| --- | --- | --- |
+| Fedora | `npm run tauri -- build --bundles rpm` | `src-tauri/target/release/bundle/rpm/` |
+| Windows | `npm run tauri -- build --bundles nsis` | `src-tauri/target/release/bundle/nsis/` |
 
-Fedora 本机依赖：
+[CI 工作流](.github/workflows/rust-local-player.yml) 在创建、重新打开或更新 PR、手动运行以及推送 `v*` 标签时触发。验证通过后并行构建两个平台的安装包。只有标签构建会发布 GitHub Release。
 
-```bash
-sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file \
-  libappindicator-gtk3-devel librsvg2-devel libxdo-devel \
-  gcc gcc-c++ make rpm-build patchelf nodejs npm
-```
+## 桌面端验收
 
-构建安装包：
+1. 用带内嵌歌词、带同名 LRC 和无歌词的歌曲连续切歌，核对声音、封面、歌词高亮和系统媒体控件。
+2. 加载中暂停、继续播放，在曲尾拖回前段。切到损坏文件时，确认旧音源停止且出现提示。
+3. 随机播放时插队、删除歌曲，从托盘退出再启动，核对当前曲目、下一首和断点。
+4. 移除音乐目录并重新打开设置，确认目录更改已保存，旧扫描结果不会重新出现。
 
-```bash
-npm ci
-npm run tauri -- build --bundles rpm
-```
+排查异常时，可查看应用日志目录中的 `frontend-errors.log` 和 `crash.log`。播放器模块与索引设计见[架构说明](docs/performance-architecture.md)。
 
-RPM 输出目录为 `src-tauri/target/release/bundle/rpm/`。推送到 `agent/rust-local-player` 分支后，也可从对应的 GitHub Actions 运行页面下载 `hydrogen-music-fedora-rpm` 产物。
+## 致谢与许可
 
-## 隐私
-
-播放器只读取用户主动选择的音乐目录，并在系统应用数据目录保存设置和播放状态。音乐文件、标签、封面、歌词和播放记录不会上传到网络服务。
-
-## 致谢
-
-感谢 [xleave/myune_music_material](https://github.com/xleave/myune_music_material) 提供本地音乐格式、元数据和歌词读取策略参考；感谢 Tauri、Vue.js、Lofty、Howler.js 及相关开源项目的贡献者。
-
-## 许可证
-
-本项目使用 [MIT License](LICENSE)。
+感谢 [xleave/myune_music_material](https://github.com/xleave/myune_music_material) 提供本地音乐格式、元数据和歌词读取策略参考。项目采用 [MIT License](LICENSE)。

@@ -13,6 +13,15 @@ use std::{
 const STALE_LOAD: &str = "stale audio load";
 const DEVICE_FAULT: &str = "audio output device faulted";
 
+// A decoder without a known duration reports zero. It still has a clock.
+fn bound_position(position: Duration, duration: Duration) -> Duration {
+    if duration.is_zero() {
+        position
+    } else {
+        position.min(duration)
+    }
+}
+
 #[derive(Clone)]
 pub struct AudioState {
     core: Arc<Mutex<AudioCore>>,
@@ -165,7 +174,8 @@ impl AudioState {
             if self.device_faulted.load(Ordering::Acquire) {
                 return Err(DEVICE_FAULT.to_string());
             }
-            let target = Duration::from_secs_f64(position.max(0.0)).min(output.duration);
+            let position = Duration::from_secs_f64(position.max(0.0));
+            let target = bound_position(position, output.duration);
             output
                 .player
                 .try_seek(target)
@@ -195,7 +205,7 @@ impl AudioState {
         core.output
             .as_ref()
             .filter(|output| output.loaded)
-            .map(|output| output.player.get_pos().min(output.duration).as_secs_f64())
+            .map(|output| bound_position(output.player.get_pos(), output.duration).as_secs_f64())
     }
 
     pub fn stop(&self) -> Result<(), String> {
@@ -225,10 +235,10 @@ impl AudioState {
 impl AudioOutput {
     fn status(&self) -> AudioStatus {
         let ended = self.loaded && self.player.empty();
-        let position = if ended {
+        let position = if ended && !self.duration.is_zero() {
             self.duration
         } else {
-            self.player.get_pos().min(self.duration)
+            bound_position(self.player.get_pos(), self.duration)
         };
         AudioStatus {
             position: position.as_secs_f64(),
@@ -236,5 +246,19 @@ impl AudioOutput {
             playing: self.loaded && !ended && !self.player.is_paused(),
             ended,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bound_position, Duration};
+
+    #[test]
+    fn only_a_known_duration_limits_seeks_and_checkpoints() {
+        let position = Duration::from_secs(32);
+        let duration = Duration::from_secs(30);
+        assert_eq!(bound_position(position, Duration::ZERO), position);
+        assert_eq!(bound_position(position, duration), duration);
+        assert_eq!(bound_position(duration, position), duration);
     }
 }
